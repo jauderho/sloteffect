@@ -157,7 +157,7 @@ function onFontsLoaded(check: () => void): () => void {
 }
 
 /** A recycled static glyph (currency, separator, punctuation, emoji). */
-interface StaticCell {
+interface FixedCell {
   el: HTMLSpanElement;
   css: string;
 }
@@ -184,7 +184,7 @@ interface CellPool {
   /** The one-row window every reel of the instance is clipped to. */
   window: HTMLSpanElement | null;
   reels: ReelCell[];
-  statics: StaticCell[];
+  fixed: FixedCell[];
 }
 
 function span(css: string): HTMLSpanElement {
@@ -257,7 +257,7 @@ function setRows(cell: ReelCell, rows: string): void {
 }
 
 /** Drop the cells beyond the first `count`, cancelling their animations. */
-function trim(cells: (StaticCell | ReelCell)[], count: number): void {
+function trim(cells: (FixedCell | ReelCell)[], count: number): void {
   for (const c of cells.splice(count)) {
     if ("anim" in c) c.anim?.cancel();
     c.el.remove();
@@ -326,7 +326,7 @@ export function SlotText({
 }: SlotTextProps) {
   const label = String(text);
   const hostRef = useRef<HTMLSpanElement>(null);
-  const poolRef = useRef<CellPool>({ window: null, reels: [], statics: [] });
+  const poolRef = useRef<CellPool>({ window: null, reels: [], fixed: [] });
 
   useLayoutEffect(() => {
     const host = hostRef.current;
@@ -450,7 +450,7 @@ export function SlotText({
           if (empty) {
             // Show the real (kerned) text; nothing animates.
             trim(pool.reels, 0);
-            trim(pool.statics, 0);
+            trim(pool.fixed, 0);
             textEl.style.visibility = "visible";
             return;
           }
@@ -465,9 +465,9 @@ export function SlotText({
           // New cells are collected in fragments and attached together, so the
           // live DOM is touched once per build.
           const newReels = document.createDocumentFragment();
-          const newStatics = document.createDocumentFragment();
+          const newFixed = document.createDocumentFragment();
           let reelCount = 0;
-          let staticCount = 0;
+          let fixedCount = 0;
           for (const { g, reel, rect, cycles } of plans) {
             const left = rect.left - hostRect.left;
 
@@ -477,12 +477,12 @@ export function SlotText({
               // box — not a shared ROW_H row — is what has to line up).
               const top = rect.top - hostRect.top;
               const css = `position:absolute;left:${left}px;top:${top}px;line-height:1;white-space:pre;pointer-events:none`;
-              let cell = pool.statics[staticCount++];
+              let cell = pool.fixed[fixedCount++];
               if (!cell) {
                 cell = { el: span(css), css };
-                pool.statics.push(cell);
+                pool.fixed.push(cell);
                 cell.el.setAttribute("aria-hidden", "true");
-                newStatics.appendChild(cell.el);
+                newFixed.appendChild(cell.el);
               } else if (cell.css !== css) {
                 cell.el.style.cssText = css;
                 cell.css = css;
@@ -549,9 +549,9 @@ export function SlotText({
             rolls.push({ cell, rowCount, firstRow, landRow, duration });
           }
           trim(pool.reels, reelCount);
-          trim(pool.statics, staticCount);
+          trim(pool.fixed, fixedCount);
           pool.window.appendChild(newReels);
-          host.appendChild(newStatics);
+          host.appendChild(newFixed);
         },
 
         // Layout reads: the rendered row advance per strip — total height over
@@ -626,7 +626,7 @@ export function SlotText({
     const pool = poolRef.current;
     return () => {
       trim(pool.reels, 0);
-      trim(pool.statics, 0);
+      trim(pool.fixed, 0);
     };
   }, []);
 

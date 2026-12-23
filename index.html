@@ -738,7 +738,7 @@ function SlotText({
 }) {
   const label = String(text);
   const hostRef = useRef(null);
-  const poolRef = useRef({ window: null, reels: [], statics: [] });
+  const poolRef = useRef({ window: null, reels: [], fixed: [] });
   useLayoutEffect(() => {
     const host = hostRef.current;
     const textEl = host?.firstElementChild;
@@ -802,7 +802,7 @@ function SlotText({
         mutate() {
           if (empty) {
             trim(pool.reels, 0);
-            trim(pool.statics, 0);
+            trim(pool.fixed, 0);
             textEl.style.visibility = "visible";
             return;
           }
@@ -813,20 +813,20 @@ function SlotText({
             host.appendChild(pool.window);
           }
           const newReels = document.createDocumentFragment();
-          const newStatics = document.createDocumentFragment();
+          const newFixed = document.createDocumentFragment();
           let reelCount = 0;
-          let staticCount = 0;
+          let fixedCount = 0;
           for (const { g, reel, rect, cycles } of plans) {
             const left = rect.left - hostRect.left;
             if (!reel) {
               const top = rect.top - hostRect.top;
               const css = `position:absolute;left:${left}px;top:${top}px;line-height:1;white-space:pre;pointer-events:none`;
-              let cell = pool.statics[staticCount++];
+              let cell = pool.fixed[fixedCount++];
               if (!cell) {
                 cell = { el: span(css), css };
-                pool.statics.push(cell);
+                pool.fixed.push(cell);
                 cell.el.setAttribute("aria-hidden", "true");
-                newStatics.appendChild(cell.el);
+                newFixed.appendChild(cell.el);
               } else if (cell.css !== css) {
                 cell.el.style.cssText = css;
                 cell.css = css;
@@ -876,9 +876,9 @@ function SlotText({
             rolls.push({ cell, rowCount, firstRow, landRow, duration });
           }
           trim(pool.reels, reelCount);
-          trim(pool.statics, staticCount);
+          trim(pool.fixed, fixedCount);
           pool.window.appendChild(newReels);
-          host.appendChild(newStatics);
+          host.appendChild(newFixed);
         },
         remeasure() {
           advances = rolls.map((r) => r.cell.el.getBoundingClientRect().height / r.rowCount);
@@ -924,7 +924,7 @@ function SlotText({
     const pool = poolRef.current;
     return () => {
       trim(pool.reels, 0);
-      trim(pool.statics, 0);
+      trim(pool.fixed, 0);
     };
   }, []);
   return React.createElement("span", {
