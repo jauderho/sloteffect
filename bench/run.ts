@@ -162,9 +162,22 @@ async function run(): Promise<void> {
     async fetch(req) {
       const url = new URL(req.url);
       const pathname = url.pathname;
+      // The page reports back, so any browser can be benchmarked just by
+      // opening the URL — no devtools or automation needed.
+      if (pathname === "/results" && req.method === "POST") {
+        console.log(`\n[bench] ${req.headers.get("user-agent")}`);
+        console.log(await req.text());
+        return new Response(null, { status: 204 });
+      }
       if (pathname === "/" || pathname === "/index.html") {
         return new Response(html, {
-          headers: { "content-type": "text/html; charset=utf-8" },
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            // Cross-origin isolation raises performance.now() resolution from
+            // 100µs–1ms to 5–20µs; most scenarios here run well under 1ms.
+            "cross-origin-opener-policy": "same-origin",
+            "cross-origin-embedder-policy": "require-corp",
+          },
         });
       }
       const filePath = join(BENCH, pathname);
@@ -192,17 +205,14 @@ async function run(): Promise<void> {
 }
 
 function countReactCopies(bundleText: string): number {
-  // Each bundled copy of react's CJS dev build embeds this exact path once
-  // (in a require/module-id comment); if "react" resolves to two different
-  // node_modules trees, Bun.build inlines it twice.
-  const marker = "react.development.js";
-  let count = 0;
-  let index = bundleText.indexOf(marker);
-  while (index !== -1) {
-    count++;
-    index = bundleText.indexOf(marker, index + marker.length);
-  }
-  return count;
+  // Bun.build labels each inlined module with a `// path` comment, so every
+  // bundled copy of react contributes exactly one of these lines (development
+  // or production build, depending on NODE_ENV).
+  return (
+    bundleText.match(
+      /^\/\/ .*\/react\/cjs\/react\.(?:development|production)\.js$/gm,
+    ) ?? []
+  ).length;
 }
 
 if (!existsSync(join(ROOT, "src"))) {
