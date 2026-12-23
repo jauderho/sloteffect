@@ -164,10 +164,10 @@ Every component accepts `direction`:
 
 ```sh
 bun install
-bun run typecheck   # tsc --noEmit (strict)
-bun run lint        # biome check
+bun run typecheck   # bun check (strict)
+bun run lint        # bun lint + bun fmt --check
 bun run test        # vitest (direction/wraparound logic)
-bun run build       # tsup → dist/ (ESM + CJS + .d.ts)
+bun run build       # bun build → dist/ (ESM + CJS + .d.ts)
 ```
 
 The showcase ([`index.html`](index.html)) is a single, build-free file deployed to

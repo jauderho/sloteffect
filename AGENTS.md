@@ -127,8 +127,7 @@ coding in this repo:
 | Tool | Use for |
 |---|---|
 | **`bat`** | Viewing files with syntax highlighting + line numbers (a `cat` replacement). |
-| **`biome`** | Linting and formatting JS/TS/JSX/TSX. Fast; the canonical formatter/linter here. |
-| **`bun`** | JS/TS package manager + runtime. Prioritize over `npm` for installs, scripts, and running TS. |
+| **`bun`** | JS/TS package manager, runtime and bundler, plus type checking (`bun check`), linting (`bun lint`) and formatting (`bun fmt`). Prioritize over `npm` for installs, scripts, and running TS. |
 | **`rg`** | Ripgrep — fast recursive text/code search. Default over `grep`/`find`. |
 | **`sg`** | ast-grep — structural (AST-aware) search and rewrite. Use for syntax-aware refactors that `rg` can't express safely. Use "outline" subcommand to get quick summary and steering |
 | **`ty`** | Astral's fast Python type checker. |
@@ -176,7 +175,7 @@ coding in this repo:
 ### TypeScript
 
 - Strict mode on. No `any` — type all props, state, and API boundaries.
-- `bun` for package management and running scripts; `biome` for lint/format.
+- `bun` for package management, scripts, builds, type checking, linting and formatting.
 - React with `shadcn/ui` + Tailwind; prefer server state (React Query / SWR) over local state.
 - Recharts for data viz; colocate chart config with the component.
 - Externalize user-facing strings (i18n-ready); use locale-aware date/number formatting.

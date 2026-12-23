@@ -44,12 +44,12 @@
   ],
   "scripts": {
     "bench": "bun run bench/run.ts",
-    "build": "tsup",
+    "build": "bun run scripts/build.ts",
     "build:index": "bun run scripts/build-index.ts",
-    "dev": "tsup --watch",
-    "typecheck": "tsc --noEmit",
-    "lint": "biome check .",
-    "format": "biome format --write .",
+    "dev": "bun --watch scripts/build.ts",
+    "typecheck": "bun check --no-script",
+    "lint": "bun lint --no-script --max-warnings=0 src bench scripts/*.ts *.ts && bun fmt --no-script --check src bench/*.ts bench/*.tsx scripts/*.ts *.ts *.json",
+    "format": "bun fmt --no-script src bench/*.ts bench/*.tsx scripts/*.ts *.ts *.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "prepublishOnly": "bun run build"
@@ -58,13 +58,10 @@
     "react": ">=18"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19",
     "react": "^19.0.0",
     "react-dom": "^19",
-    "tsup": "^9.0.0",
-    "typescript": "^7.0.2",
     "vitest": "^5.0.0"
   },
   "publishConfig": {

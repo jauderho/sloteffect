@@ -4,13 +4,7 @@
  * `prefers-reduced-motion`.
  */
 
-export {
-  DIGITS,
-  LOWER,
-  SLOT_EASING,
-  type SlotDirection,
-  UPPER,
-} from "./reel";
+export { DIGITS, LOWER, SLOT_EASING, type SlotDirection, UPPER } from "./reel";
 export { SlotLetter, type SlotLetterProps } from "./SlotLetter";
 export { SlotNumber, type SlotNumberProps } from "./SlotNumber";
 export { SlotText, type SlotTextProps } from "./SlotText";

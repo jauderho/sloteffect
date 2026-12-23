@@ -22,7 +22,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SRC = join(ROOT, "src");
@@ -42,8 +41,7 @@ const BEGIN =
   "// === BEGIN GENERATED: sloteffect inline port — from src/ via `bun run build:index`; do not edit ===";
 const END = "// === END GENERATED ===";
 
-// The <script> body is indented six spaces in index.html; match it so the
-// generated block reads naturally in context.
+// Indentation of the END marker, matching the hand-written <script> around it.
 const INDENT = "      ";
 
 const args = new Set(process.argv.slice(2));
@@ -55,19 +53,16 @@ const log = (msg: string) => {
   if (verbose) process.stderr.write(`${msg}\n`);
 };
 
-/** Transpile one source module: strip types, compile JSX, keep comments. */
-function transpile(source: string, fileName: string): string {
-  const out = ts.transpileModule(source, {
-    fileName,
-    compilerOptions: {
-      jsx: ts.JsxEmit.React,
-      target: ts.ScriptTarget.ES2020,
-      module: ts.ModuleKind.ESNext,
-      removeComments: false,
-      newLine: ts.NewLineKind.LineFeed,
-    },
-  });
-  return out.outputText;
+// Classic JSX runtime: the page has a global React and no module loader.
+const transpiler = new Bun.Transpiler({
+  loader: "tsx",
+  target: "browser",
+  tsconfig: { compilerOptions: { jsx: "react" } },
+});
+
+/** Transpile one source module: strip types and comments, compile JSX. */
+function transpile(source: string): string {
+  return transpiler.transformSync(source);
 }
 
 /**
@@ -91,17 +86,12 @@ function buildBody(): string {
   const parts = sources.map(({ file, path }) => {
     const source = readFileSync(path, "utf8");
     log(`  transpiling ${file}`);
-    const stripped = stripModuleSyntax(transpile(source, file)).trim();
+    const stripped = stripModuleSyntax(transpile(source)).trim();
     return `// ---- ${file} ${"-".repeat(Math.max(0, 66 - file.length))}\n${stripped}`;
   });
-  // One blank line between modules; collapse any runs of blank lines left by
-  // removed imports so the output stays tidy.
-  const body = parts.join("\n\n").replace(/\n{3,}/g, "\n\n");
-  // Indent every non-empty line to sit inside the <script> block.
-  return body
-    .split("\n")
-    .map((line) => (line.length ? INDENT + line : line))
-    .join("\n");
+  // Emitted verbatim, not re-indented: the transpiler may print a "\\n" string as
+  // a multi-line template literal, whose contents must not be touched.
+  return parts.join("\n\n");
 }
 
 /** Splice a freshly built body between the markers in `html`. */
