@@ -232,6 +232,63 @@ export function padOvershoot(
   return { rows, firstRow, landRow };
 }
 
+/** A digit roll with extra revolutions, split for reuse. */
+export interface LoopRoll {
+  /** The landing end of the strip — the only rows that depend on the digit. */
+  tail: string[];
+  /** Full `0…9` loops the strip needs next to `tail`. */
+  loops: number;
+  /** Whether the loops sit above the tail (rolling up) or below it. */
+  loopsFirst: boolean;
+  /** Row visible at the start of the animation (the `from` glyph). */
+  firstRow: number;
+  /** Row the reel lands on and rests at (the `to` glyph). */
+  landRow: number;
+  /** Total rows: the loops' plus the tail's. */
+  rowCount: number;
+}
+
+/**
+ * A digit's {@link buildRoll} + {@link padOvershoot} with `cycles` extra
+ * revolutions, showing the same glyphs in the same order but laid out so nearly
+ * all of its rows are constant: identical `0…9` loops, plus a short tail with
+ * the landing digit and its overshoot guard. A counter re-rolling on every frame
+ * then only ever changes the tail instead of rebuilding ~70 rows per digit.
+ */
+export function loopRoll(
+  from: string,
+  to: string,
+  direction: SlotDirection,
+  coin: number,
+  cycles: number,
+): LoopRoll {
+  const len = DIGITS.length;
+  const f = Number(from);
+  const t = Number(to);
+  const up = direction === "both" ? coin < 0.5 : direction === "up";
+  const steps = ((up ? t - f : f - t) + len) % len || len;
+  const travel = steps + cycles * len;
+  const guard: string[] = Array(Math.ceil(travel * OVERSHOOT_HEADROOM)).fill(
+    to,
+  );
+  // Rows ascend top to bottom either way; rolling up lands at the bottom of the
+  // strip, rolling down at its top.
+  const tail = up
+    ? [...DIGITS.slice(0, t + 1), ...guard]
+    : [...guard, ...DIGITS.slice(t)];
+  const tailTravel = up ? t : len - 1 - t;
+  const loops = Math.max(0, Math.ceil((travel - tailTravel) / len));
+  const landRow = up ? loops * len + t : guard.length;
+  return {
+    tail,
+    loops,
+    loopsFirst: up,
+    firstRow: up ? landRow - travel : landRow + travel,
+    landRow,
+    rowCount: loops * len + tail.length,
+  };
+}
+
 /** Number of random glyphs an ideograph spins through before settling. */
 export const SPIN_LENGTH = 6;
 

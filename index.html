@@ -394,1101 +394,1012 @@
     ></script>
     <script>
       // === BEGIN GENERATED: sloteffect inline port — from src/ via `bun run build:index`; do not edit ===
-      // ---- reel.ts -----------------------------------------------------------
-      /**
-       * sloteffect — shared reel primitives.
-       *
-       * The slot roll is built lazily: at rest a character is a single glyph, and the
-       * rolling strip (the sequence of glyphs travelled through) is computed only for
-       * the duration of a transition. `buildRoll` returns that minimal sequence plus
-       * the start/end row to show, so the component never renders a full charset.
-       *
-       * For ordered charsets (digits, same-case Latin letters) the roll travels the
-       * charset in order, wrapping around — the authentic reel. For any other glyph
-       * pair (other scripts, emoji, punctuation, cross-charset) it is a clean two-row
-       * flip, so SlotText works for arbitrary text in any writing direction.
-       */
-      /** Ordered charsets the reels roll through in sequence. */
-      const DIGITS = "0123456789";
-      const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-      const LOWER = "abcdefghijklmnopqrstuvwxyz";
-      /**
-       * Row height in `em`. Slightly taller than 1em so ascenders, descenders, CJK,
-       * and emoji are not clipped by the reel's `overflow: hidden` window.
-       */
-      const ROW_H = 1.3;
-      /**
-       * Underdamped spring (ζ≈0.68): ~5% overshoot, then a smooth settle. Sampled at
-       * 60 steps with a frequency (ω_d≈3π) high enough that the oscillation fully
-       * decays *within* the duration — so the curve lands on 1 cleanly instead of
-       * snapping the last few pixels into place. See docs/SlotNumber.md for the generator.
-       */
-      const SLOT_EASING = "linear(0, 0.0208, 0.0752, 0.1525, 0.2439, 0.3422, 0.4417, 0.5382, 0.6286, " +
-          "0.711, 0.7839, 0.847, 0.9002, 0.944, 0.9789, 1.0058, 1.0257, 1.0395, " +
-          "1.0483, 1.0529, 1.0543, 1.0532, 1.0502, 1.046, 1.041, 1.0357, 1.0303, " +
-          "1.0251, 1.0202, 1.0157, 1.0117, 1.0083, 1.0054, 1.003, 1.0011, 0.9997, " +
-          "0.9986, 0.9979, 0.9974, 0.9971, 0.9971, 0.9971, 0.9973, 0.9975, 0.9978, " +
-          "0.9981, 0.9984, 0.9986, 0.9989, 0.9991, 0.9994, 0.9995, 0.9997, 0.9998, " +
-          "0.9999, 1, 1.0001, 1.0001, 1.0001, 1.0002, 1)";
-      /**
-       * A more damped spring (ζ≈0.754) with ~2.7% overshoot — half the bounce of
-       * {@link SLOT_EASING}. Used for `SlotNumber`'s `counter` mode, where the rapid,
-       * gear-like spin reads better with a gentler settle.
-       */
-      const SLOT_EASING_SOFT = "linear(0, 0.0253, 0.0896, 0.1778, 0.2787, 0.3835, 0.486, 0.582, 0.6689, " +
-          "0.7454, 0.8108, 0.8655, 0.9101, 0.9454, 0.9727, 0.993, 1.0075, 1.0173, " +
-          "1.0232, 1.0263, 1.0272, 1.0265, 1.0247, 1.0223, 1.0196, 1.0167, 1.014, " +
-          "1.0114, 1.009, 1.0069, 1.0051, 1.0037, 1.0024, 1.0015, 1.0007, 1.0002, " +
-          "0.9998, 0.9995, 0.9994, 0.9993, 0.9993, 0.9993, 0.9993, 0.9994, 0.9995, " +
-          "0.9995, 0.9996, 0.9997, 0.9998, 0.9998, 0.9999, 0.9999, 0.9999, 1, 1, 1, " +
-          "1, 1, 1, 1, 1)";
-      /**
-       * Cubic-bezier fallback for engines without CSS `linear()` easing (Firefox
-       * <112, Safari <17.2, Chrome <113), where `Element.animate()` throws on a
-       * `linear()` string. A clean decelerate with no overshoot, so it also stays
-       * within the strip's overshoot headroom (never reveals blank past the landing
-       * row); old engines simply lose the spring bounce.
-       */
-      const FALLBACK_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
-      /** True when the engine can parse CSS `linear()` easing functions. */
-      function supportsLinearEasing() {
-          return (typeof CSS !== "undefined" &&
-              typeof CSS.supports === "function" &&
-              CSS.supports("transition-timing-function", "linear(0, 1)"));
-      }
-      /**
-       * Swap a `linear()` easing for {@link FALLBACK_EASING} on engines that cannot
-       * parse it — otherwise `Element.animate()` throws and no reel renders. Any
-       * non-`linear()` easing (including a caller's own) passes through unchanged.
-       */
-      function safeEasing(easing, supportsLinear = supportsLinearEasing()) {
-          return !supportsLinear && easing.startsWith("linear(")
-              ? FALLBACK_EASING
-              : easing;
-      }
-      /**
-       * Fraction of a roll's travel the spring easings overshoot their landing row
-       * ({@link SLOT_EASING} peaks at ~1.054, i.e. 5.4%). The strip is padded past the
-       * landing glyph by this much so the overshoot reveals the reel's continuation
-       * instead of empty space. See `SlotText`'s strip builder.
-       */
-      const OVERSHOOT_HEADROOM = 0.06;
-      /** Base roll duration (ms) before per-reel jitter. */
-      const BASE_DURATION = 750;
-      /** Maximum extra duration (ms) added per reel so columns settle asynchronously. */
-      const DURATION_JITTER = 300;
-      /** The ordered charset a character belongs to, or `null` if it has none. */
-      function charsetOf(ch) {
-          if (ch >= "0" && ch <= "9")
-              return DIGITS;
-          if (ch >= "A" && ch <= "Z")
-              return UPPER;
-          if (ch >= "a" && ch <= "z")
-              return LOWER;
-          return null;
-      }
-      /** The shared ordered charset of `from` and `to`, or `null` if they differ. */
-      function sharedCharset(from, to) {
-          const cs = charsetOf(from);
-          return cs && cs === charsetOf(to) ? cs : null;
-      }
-      /**
-       * Inclusive path through `charset` from `from` to `to` stepping forward (+1,
-       * wrapping). `cycles` prepends that many extra full revolutions, so the reel
-       * travels further in the same duration — i.e. spins faster (see `counterCycles`).
-       */
-      function forwardPath(charset, from, to, cycles = 0) {
-          const len = charset.length;
-          const fi = charset.indexOf(from);
-          const ti = charset.indexOf(to);
-          const steps = ((ti - fi + len) % len || len) + cycles * len;
-          const rows = [];
-          for (let k = 0; k <= steps; k++)
-              rows.push(charset[(fi + k) % len]);
-          return rows;
-      }
-      /** Inclusive path through `charset` from `from` to `to` stepping backward (-1, wrapping). */
-      function backwardPath(charset, from, to, cycles = 0) {
-          const len = charset.length;
-          const fi = charset.indexOf(from);
-          const ti = charset.indexOf(to);
-          const steps = ((fi - ti + len) % len || len) + cycles * len;
-          const rows = [];
-          for (let k = 0; k <= steps; k++)
-              rows.push(charset[(((fi - k) % len) + len) % len]);
-          return rows;
-      }
-      /**
-       * Build the minimal rolling strip for a `from → to` transition.
-       *
-       * Ordered charsets travel their charset in order (wrapping). Any other pair is
-       * a flip from `from` to `to`, optionally spun through `fill` glyphs in between
-       * (used for ideographs — see {@link sampleSpin}).
-       *
-       * @param coin Random value in [0, 1) used only when `direction === "both"`.
-       * @param fill Intermediate glyphs inserted between `from` and `to` for
-       *   non-ordered pairs (ignored for ordered charsets).
-       * @param cycles Extra full revolutions for ordered charsets (faster spin in the
-       *   same duration); ignored for non-ordered pairs. See {@link counterCycles}.
-       */
-      function buildRoll(from, to, direction, coin, fill = [], cycles = 0) {
-          const rollUp = direction === "both" ? coin < 0.5 : direction === "up";
-          const cs = sharedCharset(from, to);
-          const path = cs
-              ? rollUp
-                  ? forwardPath(cs, from, to, cycles)
-                  : backwardPath(cs, from, to, cycles)
-              : [from, ...fill, to];
-          if (rollUp)
-              return { rows: path, startRow: 0, endRow: path.length - 1 };
-          const rows = path.slice().reverse();
-          return { rows, startRow: rows.length - 1, endRow: 0 };
-      }
-      /**
-       * Pad a roll's `rows` just past the landing row, in the travel direction, with
-       * the landing glyph — so the spring easing's overshoot slides through that same
-       * glyph instead of revealing empty space beyond the strip (a seamless bounce).
-       * The guard count scales with the roll's travel (see {@link OVERSHOOT_HEADROOM}).
-       * An up-roll (`endRow >= startRow`) appends the guard rows; a down-roll prepends
-       * them and shifts both indices so the rest position is unchanged. Mutates and
-       * returns `rows`.
-       */
-      function padOvershoot(rows, startRow, endRow, headroom = OVERSHOOT_HEADROOM) {
-          const target = rows[endRow];
-          const guard = Math.ceil(Math.abs(endRow - startRow) * headroom);
-          let landRow = endRow;
-          let firstRow = startRow;
-          if (endRow >= startRow) {
-              for (let k = 0; k < guard; k++)
-                  rows.push(target);
-          }
-          else {
-              for (let k = 0; k < guard; k++)
-                  rows.unshift(target);
-              landRow += guard;
-              firstRow += guard;
-          }
-          return { rows, firstRow, landRow };
-      }
-      /** Number of random glyphs an ideograph spins through before settling. */
-      const SPIN_LENGTH = 6;
-      /**
-       * Common Traditional Chinese characters used as the default spinner pool for
-       * ideographs — random members are rolled through to simulate a reel.
-       */
-      const DEFAULT_SPIN_POOL = "的一是不了人我在有他這為之大來以個中上們到說國和地也子時道出而要於就下得可你年生自會那後能對著事其裡所去行過家十用發天如然作方成者多日都三小軍二無同麼經法當起與好看學進種將還分此心前面又定見只主沒公從金東風花雨山水火土木月日星雲海";
-      /** True when `ch`'s first code point is a CJK ideograph. */
-      function isIdeograph(ch) {
-          const cp = ch.codePointAt(0) ?? 0;
-          return ((cp >= 0x3400 && cp <= 0x9fff) ||
-              (cp >= 0xf900 && cp <= 0xfaff) ||
-              (cp >= 0x20000 && cp <= 0x2fa1f));
-      }
-      /** True when `ch` is an emoji / pictographic glyph (which never rolls). */
-      function isEmoji(ch) {
-          // Cheap bail-out: the lowest Extended_Pictographic code point is © (U+00A9),
-          // so plain ASCII (digits, Latin, punctuation — the common case) can skip the
-          // Unicode-property regex entirely.
-          if ((ch.codePointAt(0) ?? 0) < 0xa9)
-              return false;
-          return /\p{Extended_Pictographic}/u.test(ch);
-      }
-      // Cached per-pool glyph arrays so hot paths (one lookup per grapheme, per
-      // build) don't re-split the same charset or spin pool with Array.from.
-      const POOL_CACHE = new Map();
-      function poolChars(pool) {
-          let chars = POOL_CACHE.get(pool);
-          if (!chars) {
-              chars = Array.from(pool);
-              // The cache only ever holds charsets and spin pools (a handful of strings);
-              // bound it anyway so adversarial per-call pools can't grow it unboundedly.
-              if (POOL_CACHE.size > 32)
-                  POOL_CACHE.clear();
-              POOL_CACHE.set(pool, chars);
-          }
-          return chars;
-      }
-      /**
-       * Coarse class of a grapheme. Digits and same-case Latin letters roll their
-       * charset; ideographs and other-script letters spin/flip; `symbol` (currency,
-       * separators, spaces, punctuation) and `emoji` never animate.
-       */
-      function glyphKind(ch) {
-          if (isEmoji(ch))
-              return "emoji";
-          const cs = charsetOf(ch);
-          if (cs)
-              return cs;
-          if (isIdeograph(ch))
-              return "ideograph";
-          return /\p{Letter}/u.test(ch) ? "letter" : "symbol";
-      }
-      /** Kinds whose graphemes never animate (they swap in place). */
-      const STATIC_KINDS = new Set(["emoji", "symbol"]);
-      /** Pick `n` random glyphs from `pool` (for the ideograph spinner). */
-      function sampleSpin(pool, n, rand = Math.random) {
-          const out = [];
-          const chars = poolChars(pool);
-          for (let i = 0; i < n; i++)
-              out.push(chars[Math.floor(rand() * chars.length)]);
-          return out;
-      }
-      /** Pick a random glyph from `pool`, avoiding `exclude` when possible. */
-      function randomGlyph(pool, exclude = "", rand = Math.random) {
-          const choices = pool.filter((g) => g !== exclude);
-          const from = choices.length ? choices : pool;
-          return from[Math.floor(rand() * from.length)] ?? "";
-      }
-      /**
-       * Decide how `target` should animate given the previous grapheme aligned to its
-       * position (`source`, or `null` when none lines up).
-       *
-       * - Emoji and symbols never animate → returns `null`.
-       * - A same-kind, unchanged source → `null` (the real text already shows it).
-       * - A same-kind, changed source → rolls from that real value.
-       * - Otherwise a same-kind start glyph is synthesized (digits/letters from their
-       *   charset, ideographs from `spinPool`, other scripts from `letterPool`) so the
-       *   grapheme still spins regardless of how the two strings line up.
-       *
-       * @param letterPool Same-kind glyphs (other scripts) drawn from the live text.
-       */
-      function chooseReel(target, source, letterPool, spinPool, rand = Math.random) {
-          const kind = glyphKind(target);
-          if (STATIC_KINDS.has(kind))
-              return null;
-          const cs = charsetOf(target);
-          const usable = source && !isEmoji(source) && glyphKind(source) === kind;
-          const from = usable
-              ? source
-              : randomGlyph(cs
-                  ? poolChars(cs)
-                  : isIdeograph(target)
-                      ? poolChars(spinPool)
-                      : letterPool, target, rand);
-          if (!from || from === target)
-              return null;
-          const fill = cs
-              ? []
-              : isIdeograph(target)
-                  ? sampleSpin(spinPool, SPIN_LENGTH, rand)
-                  : sampleSpin(letterPool.join(""), SPIN_LENGTH, rand);
-          return { from, fill };
-      }
-      /** Per-reel roll duration (ms) with jitter applied. */
-      function rollDuration(coin = Math.random()) {
-          return BASE_DURATION + coin * DURATION_JITTER;
-      }
-      /** Most extra revolutions a single counter digit may roll (caps fast spins). */
-      const COUNTER_CYCLE_CAP = 6;
-      /**
-       * Resolve one digit of a gear-reduction odometer for a `prev → cur` change,
-       * both given in the smallest unit (e.g. integer cents). `place` is the power of
-       * ten this digit occupies (`0` = units, `1` = tens, …). A digit advances by the
-       * number of its own place-steps the value crossed, so low places spin many
-       * revolutions (a blur) while high places barely move — exactly like the wheels
-       * of an odometer. Revolutions are capped by {@link COUNTER_CYCLE_CAP}.
-       */
-      function odometerDigit(prev, cur, place, cap = COUNTER_CYCLE_CAP) {
-          const p = 10 ** place;
-          const pv = Math.floor(prev / p);
-          const steps = Math.floor(cur / p) - pv;
-          return {
-              from: String(((pv % 10) + 10) % 10),
-              cycles: Math.min(cap, Math.floor(Math.abs(steps) / 10)),
-          };
-      }
-      /** FNV-1a hash of a string → 32-bit seed (for deterministic spins). */
-      function hashSeed(str) {
-          let h = 2166136261;
-          for (let i = 0; i < str.length; i++) {
-              h ^= str.charCodeAt(i);
-              h = Math.imul(h, 16777619);
-          }
-          return h >>> 0;
-      }
-      /**
-       * Seeded PRNG (mulberry32) returning values in [0, 1). The same seed yields the
-       * same sequence, so a value can be made to spin identically every time.
-       */
-      function makeRng(seed) {
-          let s = seed >>> 0;
-          return () => {
-              s = (s + 0x6d2b79f5) | 0;
-              let t = Math.imul(s ^ (s >>> 15), 1 | s);
-              t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-              return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-          };
-      }
-      /** True when the user has requested reduced motion. */
-      function prefersReducedMotion() {
-          return (typeof window !== "undefined" &&
-              !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-      }
-      // One grapheme segmenter for the whole module — constructing one per call is
-      // surprisingly costly, and it is stateless, so it is safe to reuse.
-      const SEGMENTER = typeof Intl !== "undefined" && "Segmenter" in Intl
-          ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-          : null;
-      /**
-       * Split `text` into grapheme clusters with their UTF-16 offsets (for Range
-       * probing). All-ASCII text (numbers, plain Latin) has no grapheme clusters, so
-       * it takes a one-code-unit-per-char fast path that matches the segmenter without
-       * its per-call cost — worth skipping for a scrubbing counter's per-frame
-       * rebuilds. Non-ASCII (CJK, emoji, combining marks) uses the segmenter when
-       * available, else the same per-code-point split.
-       */
-      function segmentWithOffsets(text) {
-          const out = [];
-          if (SEGMENTER && /[\u0080-\uFFFF]/.test(text)) {
-              for (const s of SEGMENTER.segment(text))
-                  out.push({ g: s.segment, start: s.index });
-              return out;
-          }
-          let i = 0;
-          for (const ch of text) {
-              out.push({ g: ch, start: i });
-              i += ch.length;
-          }
-          return out;
-      }
+// ---- reel.ts -----------------------------------------------------------
+const DIGITS = "0123456789";
+const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const LOWER = "abcdefghijklmnopqrstuvwxyz";
+const ROW_H = 1.3;
+const SLOT_EASING = "linear(0, 0.0208, 0.0752, 0.1525, 0.2439, 0.3422, 0.4417, 0.5382, 0.6286, " + "0.711, 0.7839, 0.847, 0.9002, 0.944, 0.9789, 1.0058, 1.0257, 1.0395, " + "1.0483, 1.0529, 1.0543, 1.0532, 1.0502, 1.046, 1.041, 1.0357, 1.0303, " + "1.0251, 1.0202, 1.0157, 1.0117, 1.0083, 1.0054, 1.003, 1.0011, 0.9997, " + "0.9986, 0.9979, 0.9974, 0.9971, 0.9971, 0.9971, 0.9973, 0.9975, 0.9978, " + "0.9981, 0.9984, 0.9986, 0.9989, 0.9991, 0.9994, 0.9995, 0.9997, 0.9998, " + "0.9999, 1, 1.0001, 1.0001, 1.0001, 1.0002, 1)";
+const SLOT_EASING_SOFT = "linear(0, 0.0253, 0.0896, 0.1778, 0.2787, 0.3835, 0.486, 0.582, 0.6689, " + "0.7454, 0.8108, 0.8655, 0.9101, 0.9454, 0.9727, 0.993, 1.0075, 1.0173, " + "1.0232, 1.0263, 1.0272, 1.0265, 1.0247, 1.0223, 1.0196, 1.0167, 1.014, " + "1.0114, 1.009, 1.0069, 1.0051, 1.0037, 1.0024, 1.0015, 1.0007, 1.0002, " + "0.9998, 0.9995, 0.9994, 0.9993, 0.9993, 0.9993, 0.9993, 0.9994, 0.9995, " + "0.9995, 0.9996, 0.9997, 0.9998, 0.9998, 0.9999, 0.9999, 0.9999, 1, 1, 1, " + "1, 1, 1, 1, 1)";
+const FALLBACK_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+function supportsLinearEasing() {
+  return typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("transition-timing-function", "linear(0, 1)");
+}
+function safeEasing(easing, supportsLinear = supportsLinearEasing()) {
+  return !supportsLinear && easing.startsWith("linear(") ? FALLBACK_EASING : easing;
+}
+const OVERSHOOT_HEADROOM = 0.06;
+const BASE_DURATION = 750;
+const DURATION_JITTER = 300;
+function charsetOf(ch) {
+  if (ch >= "0" && ch <= "9")
+    return DIGITS;
+  if (ch >= "A" && ch <= "Z")
+    return UPPER;
+  if (ch >= "a" && ch <= "z")
+    return LOWER;
+  return null;
+}
+function sharedCharset(from, to) {
+  const cs = charsetOf(from);
+  return cs && cs === charsetOf(to) ? cs : null;
+}
+function forwardPath(charset, from, to, cycles = 0) {
+  const len = charset.length;
+  const fi = charset.indexOf(from);
+  const ti = charset.indexOf(to);
+  const steps = ((ti - fi + len) % len || len) + cycles * len;
+  const rows = [];
+  for (let k = 0;k <= steps; k++)
+    rows.push(charset[(fi + k) % len]);
+  return rows;
+}
+function backwardPath(charset, from, to, cycles = 0) {
+  const len = charset.length;
+  const fi = charset.indexOf(from);
+  const ti = charset.indexOf(to);
+  const steps = ((fi - ti + len) % len || len) + cycles * len;
+  const rows = [];
+  for (let k = 0;k <= steps; k++)
+    rows.push(charset[((fi - k) % len + len) % len]);
+  return rows;
+}
+function buildRoll(from, to, direction, coin, fill = [], cycles = 0) {
+  const rollUp = direction === "both" ? coin < 0.5 : direction === "up";
+  const cs = sharedCharset(from, to);
+  const path = cs ? rollUp ? forwardPath(cs, from, to, cycles) : backwardPath(cs, from, to, cycles) : [from, ...fill, to];
+  if (rollUp)
+    return { rows: path, startRow: 0, endRow: path.length - 1 };
+  const rows = path.slice().reverse();
+  return { rows, startRow: rows.length - 1, endRow: 0 };
+}
+function padOvershoot(rows, startRow, endRow, headroom = OVERSHOOT_HEADROOM) {
+  const target = rows[endRow];
+  const guard = Math.ceil(Math.abs(endRow - startRow) * headroom);
+  let landRow = endRow;
+  let firstRow = startRow;
+  if (endRow >= startRow) {
+    for (let k = 0;k < guard; k++)
+      rows.push(target);
+  } else {
+    for (let k = 0;k < guard; k++)
+      rows.unshift(target);
+    landRow += guard;
+    firstRow += guard;
+  }
+  return { rows, firstRow, landRow };
+}
+function loopRoll(from, to, direction, coin, cycles) {
+  const len = DIGITS.length;
+  const f = Number(from);
+  const t = Number(to);
+  const up = direction === "both" ? coin < 0.5 : direction === "up";
+  const steps = ((up ? t - f : f - t) + len) % len || len;
+  const travel = steps + cycles * len;
+  const guard = Array(Math.ceil(travel * OVERSHOOT_HEADROOM)).fill(to);
+  const tail = up ? [...DIGITS.slice(0, t + 1), ...guard] : [...guard, ...DIGITS.slice(t)];
+  const tailTravel = up ? t : len - 1 - t;
+  const loops = Math.max(0, Math.ceil((travel - tailTravel) / len));
+  const landRow = up ? loops * len + t : guard.length;
+  return {
+    tail,
+    loops,
+    loopsFirst: up,
+    firstRow: up ? landRow - travel : landRow + travel,
+    landRow,
+    rowCount: loops * len + tail.length
+  };
+}
+const SPIN_LENGTH = 6;
+const DEFAULT_SPIN_POOL = "的一是不了人我在有他這為之大來以個中上們到說國和地也子時道出而要於就下得可你年生自會那後能對著事其裡所去行過家十用發天如然作方成者多日都三小軍二無同麼經法當起與好看學進種將還分此心前面又定見只主沒公從金東風花雨山水火土木月日星雲海";
+function isIdeograph(ch) {
+  const cp = ch.codePointAt(0) ?? 0;
+  return cp >= 13312 && cp <= 40959 || cp >= 63744 && cp <= 64255 || cp >= 131072 && cp <= 195103;
+}
+function isEmoji(ch) {
+  if ((ch.codePointAt(0) ?? 0) < 169)
+    return false;
+  return /\p{Extended_Pictographic}/u.test(ch);
+}
+const POOL_CACHE = new Map;
+function poolChars(pool) {
+  let chars = POOL_CACHE.get(pool);
+  if (!chars) {
+    chars = Array.from(pool);
+    if (POOL_CACHE.size > 32)
+      POOL_CACHE.clear();
+    POOL_CACHE.set(pool, chars);
+  }
+  return chars;
+}
+function glyphKind(ch) {
+  if (isEmoji(ch))
+    return "emoji";
+  const cs = charsetOf(ch);
+  if (cs)
+    return cs;
+  if (isIdeograph(ch))
+    return "ideograph";
+  return /\p{Letter}/u.test(ch) ? "letter" : "symbol";
+}
+const STATIC_KINDS = new Set(["emoji", "symbol"]);
+function sampleSpin(pool, n, rand = Math.random) {
+  const out = [];
+  const chars = poolChars(pool);
+  for (let i = 0;i < n; i++)
+    out.push(chars[Math.floor(rand() * chars.length)]);
+  return out;
+}
+function randomGlyph(pool, exclude = "", rand = Math.random) {
+  const choices = pool.filter((g) => g !== exclude);
+  const from = choices.length ? choices : pool;
+  return from[Math.floor(rand() * from.length)] ?? "";
+}
+function chooseReel(target, source, letterPool, spinPool, rand = Math.random) {
+  const kind = glyphKind(target);
+  if (STATIC_KINDS.has(kind))
+    return null;
+  const cs = charsetOf(target);
+  const usable = source && !isEmoji(source) && glyphKind(source) === kind;
+  const from = usable ? source : randomGlyph(cs ? poolChars(cs) : isIdeograph(target) ? poolChars(spinPool) : letterPool, target, rand);
+  if (!from || from === target)
+    return null;
+  const fill = cs ? [] : isIdeograph(target) ? sampleSpin(spinPool, SPIN_LENGTH, rand) : sampleSpin(letterPool.join(""), SPIN_LENGTH, rand);
+  return { from, fill };
+}
+function rollDuration(coin = Math.random()) {
+  return BASE_DURATION + coin * DURATION_JITTER;
+}
+const COUNTER_CYCLE_CAP = 6;
+function odometerDigit(prev, cur, place, cap = COUNTER_CYCLE_CAP) {
+  const p = 10 ** place;
+  const pv = Math.floor(prev / p);
+  const steps = Math.floor(cur / p) - pv;
+  return {
+    from: String((pv % 10 + 10) % 10),
+    cycles: Math.min(cap, Math.floor(Math.abs(steps) / 10))
+  };
+}
+function hashSeed(str) {
+  let h = 2166136261;
+  for (let i = 0;i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function makeRng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = s + 1831565813 | 0;
+    let t = Math.imul(s ^ s >>> 15, 1 | s);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function prefersReducedMotion() {
+  return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+const SEGMENTER = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+function segmentWithOffsets(text) {
+  const out = [];
+  if (SEGMENTER && /[\u0080-\uFFFF]/.test(text)) {
+    for (const s of SEGMENTER.segment(text))
+      out.push({ g: s.segment, start: s.index });
+    return out;
+  }
+  let i = 0;
+  for (const ch of text) {
+    out.push({ g: ch, start: i });
+    i += ch.length;
+  }
+  return out;
+}
 
-      // ---- SlotText.tsx ------------------------------------------------------
-      /**
-       * sloteffect — SlotText (and the engine behind SlotLetter/SlotNumber).
-       *
-       * A hidden text run (kept for sizing, kerning and accessibility) is measured to
-       * find each grapheme's real, kerned box. Every animatable grapheme then gets an
-       * absolutely-positioned reel placed on that box; the reel spins from a random
-       * same-kind glyph and *lands on its own glyph and stays there*. Because the reel
-       * that animates is also the reel shown at rest, nothing is ever swapped out at
-       * the end — so characters never shift, in any axis, once the roll settles.
-       *
-       * Each value is a self-contained animation: the previous reels are wiped and the
-       * new text spins in from scratch (no morph from one value to the next). Digits
-       * and same-case Latin letters roll their charset, ideographs and other scripts
-       * spin through random in-script glyphs; symbols (currency, separators, spaces)
-       * and emoji never spin. Honors `prefers-reduced-motion`.
-       */
-
-      /** Steady (un-jittered) roll duration used when `randomSpin` is off. */
-      const STEADY_COIN = 0.5;
-      const buildQueue = [];
-      let flushQueued = false;
-      /**
-       * Shared build scheduler. Alternating one instance's layout reads with
-       * another's DOM writes forces a synchronous layout per instance — a page of
-       * counters updating together would thrash layout 2×N times per frame. Instead
-       * every build scheduled in the same task is flushed together in a microtask
-       * (after React's commit, still before paint), one phase at a time across all
-       * jobs, so a whole flush costs two forced layouts no matter how many slots
-       * update at once. A bonus: several synchronous re-renders of one component
-       * coalesce — the superseded builds are cancelled and never touch the DOM.
-       */
-      function scheduleBuild(job) {
-          buildQueue.push(job);
-          if (flushQueued)
-              return;
-          flushQueued = true;
-          queueMicrotask(() => {
-              flushQueued = false;
-              const jobs = buildQueue.splice(0);
-              for (const j of jobs)
-                  if (!j.cancelled)
-                      j.measure();
-              for (const j of jobs)
-                  if (!j.cancelled)
-                      j.mutate();
-              for (const j of jobs)
-                  if (!j.cancelled)
-                      j.remeasure();
-              for (const j of jobs)
-                  if (!j.cancelled)
-                      j.commit();
+// ---- SlotText.tsx ------------------------------------------------------
+const STEADY_COIN = 0.5;
+let queued = new Map;
+let deferred = new Map;
+const builtThisFrame = new Set;
+function scheduleBuild(pool, job) {
+  if (builtThisFrame.has(pool)) {
+    deferred.set(pool, job);
+    return;
+  }
+  queued.set(pool, job);
+  if (queued.size > 1)
+    return;
+  queueMicrotask(() => {
+    const jobs = queued;
+    queued = new Map;
+    flush(jobs);
+  });
+}
+function cancelBuild(pool) {
+  queued.delete(pool);
+  deferred.delete(pool);
+}
+function flush(jobs) {
+  if (jobs.size === 0)
+    return;
+  const ctx = {
+    reducedMotion: prefersReducedMotion(),
+    width: window.innerWidth,
+    height: window.innerHeight
+  };
+  for (const job of jobs.values())
+    job.measure(ctx);
+  for (const job of jobs.values())
+    job.mutate();
+  for (const job of jobs.values())
+    job.remeasure();
+  for (const job of jobs.values())
+    job.commit();
+  if (builtThisFrame.size === 0)
+    requestAnimationFrame(onFrame);
+  for (const pool of jobs.keys())
+    builtThisFrame.add(pool);
+}
+function onFrame() {
+  builtThisFrame.clear();
+  const jobs = deferred;
+  deferred = new Map;
+  flush(jobs);
+}
+const fontChecks = new Set;
+const runFontChecks = () => {
+  for (const check of fontChecks)
+    check();
+};
+let fontsReadyQueued = false;
+function onFontsLoaded(check) {
+  const fonts = document.fonts;
+  if (!fonts)
+    return () => {};
+  if (fontChecks.size === 0)
+    fonts.addEventListener?.("loadingdone", runFontChecks);
+  fontChecks.add(check);
+  if (fonts.status !== "loaded" && !fontsReadyQueued) {
+    fontsReadyQueued = true;
+    fonts.ready.then(() => {
+      fontsReadyQueued = false;
+      runFontChecks();
+    });
+  }
+  return () => {
+    fontChecks.delete(check);
+    if (fontChecks.size === 0)
+      fonts.removeEventListener?.("loadingdone", runFontChecks);
+  };
+}
+function span(css) {
+  const el = document.createElement("span");
+  el.style.cssText = css;
+  return el;
+}
+const WINDOW_CSS = `position:absolute;left:0;top:0;width:100%;height:${ROW_H}em;overflow:hidden;contain:strict;pointer-events:none`;
+const STRIP_CSS = `position:absolute;top:0;white-space:pre;line-height:${ROW_H};overflow:hidden;overflow:clip`;
+function setText(el, text) {
+  const node = el.firstChild;
+  if (!(node instanceof Text))
+    el.textContent = text;
+  else if (node.data !== text)
+    node.data = text;
+}
+function setLoops(cell, count, before, tail) {
+  if (!cell.loops || !cell.tail) {
+    cell.loops = span("display:block");
+    cell.tail = span("display:block");
+    cell.loopCount = 0;
+    cell.el.replaceChildren(cell.loops, cell.tail);
+  }
+  if (count > cell.loopCount) {
+    cell.loopCount = count;
+    const loop = Array.from(DIGITS).join(`
+`);
+    setText(cell.loops, Array(count).fill(loop).join(`
+`));
+  }
+  setText(cell.tail, tail);
+  if (cell.el.firstChild === cell.loops !== before)
+    cell.el.insertBefore(cell.tail, before ? null : cell.loops);
+}
+function setRows(cell, rows) {
+  cell.loops = null;
+  cell.tail = null;
+  setText(cell.el, rows);
+}
+function trim(cells, count) {
+  for (const c of cells.splice(count)) {
+    if ("anim" in c)
+      c.anim?.cancel();
+    c.el.remove();
+  }
+}
+const HOST_STYLE = {
+  position: "relative",
+  display: "inline-block",
+  whiteSpace: "pre",
+  lineHeight: ROW_H,
+  fontKerning: "normal",
+  textRendering: "optimizeLegibility"
+};
+function SlotText({
+  text,
+  direction = "both",
+  dir = "auto",
+  spinPool = DEFAULT_SPIN_POOL,
+  randomSpin = false,
+  digitCycles,
+  digitFrom,
+  easing = SLOT_EASING,
+  className,
+  style
+}) {
+  const label = String(text);
+  const hostRef = useRef(null);
+  const poolRef = useRef({ window: null, reels: [], statics: [] });
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    const textEl = host?.firstElementChild;
+    if (!host || !textEl)
+      return;
+    const pool = poolRef.current;
+    const makeJob = () => {
+      const rand = randomSpin ? Math.random : makeRng(hashSeed(label));
+      let empty = false;
+      let hostRect;
+      const plans = [];
+      const rolls = [];
+      let advances = [];
+      return {
+        measure(ctx) {
+          textWidth = textEl.getBoundingClientRect().width;
+          const node = textEl.firstChild;
+          if (!node || ctx.reducedMotion) {
+            empty = true;
+            return;
+          }
+          const toG = segmentWithOffsets(label);
+          hostRect = host.getBoundingClientRect();
+          if (hostRect.bottom < 0 || hostRect.top > ctx.height || hostRect.right < 0 || hostRect.left > ctx.width) {
+            empty = true;
+            return;
+          }
+          const letterPool = [
+            ...new Set(toG.map((x) => x.g).filter((g) => glyphKind(g) === "letter"))
+          ];
+          const range = document.createRange();
+          let digitIdx = 0;
+          for (const grapheme of toG) {
+            const isDigit = charsetOf(grapheme.g) === DIGITS;
+            let cycles = 0;
+            let reel;
+            if (isDigit) {
+              const i = digitIdx++;
+              cycles = digitCycles?.[i] ?? 0;
+              if (digitFrom) {
+                const from = digitFrom[i] ?? grapheme.g;
+                reel = from === grapheme.g && cycles === 0 ? null : { from, fill: [] };
+              } else {
+                reel = chooseReel(grapheme.g, null, letterPool, spinPool, rand);
+              }
+            } else {
+              reel = chooseReel(grapheme.g, null, letterPool, spinPool, rand);
+            }
+            if (!reel && grapheme.g.trim() === "")
+              continue;
+            range.setStart(node, grapheme.start);
+            range.setEnd(node, grapheme.start + grapheme.g.length);
+            plans.push({
+              g: grapheme.g,
+              reel,
+              rect: range.getBoundingClientRect(),
+              cycles
+            });
+          }
+        },
+        mutate() {
+          if (empty) {
+            trim(pool.reels, 0);
+            trim(pool.statics, 0);
+            textEl.style.visibility = "visible";
+            return;
+          }
+          textEl.style.visibility = "hidden";
+          if (!pool.window) {
+            pool.window = span(WINDOW_CSS);
+            pool.window.setAttribute("aria-hidden", "true");
+            host.appendChild(pool.window);
+          }
+          const newReels = document.createDocumentFragment();
+          const newStatics = document.createDocumentFragment();
+          let reelCount = 0;
+          let staticCount = 0;
+          for (const { g, reel, rect, cycles } of plans) {
+            const left = rect.left - hostRect.left;
+            if (!reel) {
+              const top = rect.top - hostRect.top;
+              const css = `position:absolute;left:${left}px;top:${top}px;line-height:1;white-space:pre;pointer-events:none`;
+              let cell = pool.statics[staticCount++];
+              if (!cell) {
+                cell = { el: span(css), css };
+                pool.statics.push(cell);
+                cell.el.setAttribute("aria-hidden", "true");
+                newStatics.appendChild(cell.el);
+              } else if (cell.css !== css) {
+                cell.el.style.cssText = css;
+                cell.css = css;
+              }
+              setText(cell.el, g);
+              continue;
+            }
+            let cell = pool.reels[reelCount++];
+            if (!cell) {
+              cell = {
+                el: span(STRIP_CSS),
+                tail: null,
+                loops: null,
+                loopCount: 0,
+                anim: null,
+                duration: 0,
+                easing: ""
+              };
+              pool.reels.push(cell);
+              newReels.appendChild(cell.el);
+            }
+            const style = cell.el.style;
+            style.left = `${left}px`;
+            style.width = `${rect.width}px`;
+            const coin = rand();
+            const duration = rollDuration(randomSpin ? Math.random() : STEADY_COIN);
+            if (cycles > 0 || cell.loops && charsetOf(g) === DIGITS) {
+              const roll = loopRoll(reel.from, g, direction, coin, cycles);
+              setLoops(cell, roll.loops, roll.loopsFirst, roll.tail.join(`
+`));
+              const extra = (cell.loopCount - roll.loops) * DIGITS.length;
+              const shift = roll.loopsFirst ? extra : 0;
+              rolls.push({
+                cell,
+                rowCount: roll.rowCount + extra,
+                firstRow: roll.firstRow + shift,
+                landRow: roll.landRow + shift,
+                duration
+              });
+              continue;
+            }
+            const roll = buildRoll(reel.from, g, direction, coin, reel.fill);
+            const { rows, firstRow, landRow } = padOvershoot(roll.rows, roll.startRow, roll.endRow);
+            setRows(cell, rows.join(`
+`));
+            const rowCount = rows.length;
+            rolls.push({ cell, rowCount, firstRow, landRow, duration });
+          }
+          trim(pool.reels, reelCount);
+          trim(pool.statics, staticCount);
+          pool.window.appendChild(newReels);
+          host.appendChild(newStatics);
+        },
+        remeasure() {
+          advances = rolls.map((r) => r.cell.el.getBoundingClientRect().height / r.rowCount);
+        },
+        commit() {
+          const settle = safeEasing(easing);
+          rolls.forEach(({ cell, firstRow, landRow, duration }, i) => {
+            const advance = advances[i];
+            const rest = `translateY(${-landRow * advance}px)`;
+            cell.el.style.transform = rest;
+            const frames = {
+              transform: [`translateY(${-firstRow * advance}px)`, rest]
+            };
+            if (cell.anim) {
+              const effect = cell.anim.effect;
+              effect.setKeyframes(frames);
+              if (cell.duration !== duration || cell.easing !== settle)
+                effect.updateTiming({ duration, easing: settle });
+              cell.anim.currentTime = 0;
+              cell.anim.play();
+            } else {
+              cell.anim = cell.el.animate(frames, { duration, easing: settle });
+            }
+            cell.duration = duration;
+            cell.easing = settle;
           });
-      }
-      // Strips whose roll has finished, waiting to have `will-change` released.
-      // Batched the same way as scheduleBuild: every `anim.finished` that resolves
-      // in the same task is released together in one microtask, so a page whose
-      // counters all settle at once doesn't release one style per task.
-      const releaseQueue = [];
-      let releaseQueued = false;
-      function scheduleRelease(strip) {
-          releaseQueue.push(strip);
-          if (releaseQueued)
-              return;
-          releaseQueued = true;
-          queueMicrotask(() => {
-              releaseQueued = false;
-              for (const s of releaseQueue.splice(0))
-                  s.style.willChange = "auto";
-          });
-      }
-      /** Nearest opaque background color, so a rolling reel hides the glyph beneath it. */
-      function resolveBackground(el) {
-          let node = el;
-          while (node) {
-              const bg = getComputedStyle(node).backgroundColor;
-              if (bg && bg !== "transparent" && !bg.startsWith("rgba(0, 0, 0, 0"))
-                  return bg;
-              node = node.parentElement;
-          }
-          return getComputedStyle(document.body).backgroundColor || "#fff";
-      }
-      function SlotText({ text, direction = "both", dir = "auto", spinPool = DEFAULT_SPIN_POOL, randomSpin = false, digitCycles, digitFrom, easing = SLOT_EASING, className, style, }) {
-          const label = String(text);
-          const hostRef = useRef(null);
-          const textRef = useRef(null);
-          const layerRef = useRef(null);
-          const cellsRef = useRef([]);
-          // Animations created by the current build, so a wipe can cancel them directly
-          // instead of enumerating with getAnimations() — which walks the subtree and
-          // allocates on every value change.
-          const animsRef = useRef([]);
-          // The surface color baked onto the resting reel cells. Tracked so a theme
-          // switch (which keeps the value, so the reels aren't rebuilt) can be detected
-          // and repainted in place.
-          const bgRef = useRef("");
-          useLayoutEffect(() => {
-              const host = hostRef.current;
-              const textEl = textRef.current;
-              const layer = layerRef.current;
-              if (!host || !textEl || !layer)
-                  return;
-              // Wipe the previous value's reels before spinning this one in.
-              const wipe = () => {
-                  for (const a of animsRef.current)
-                      a.cancel();
-                  animsRef.current = [];
-                  for (const c of cellsRef.current)
-                      c.remove();
-                  cellsRef.current = [];
-              };
-              // One build = measure the hidden text, build the reels, measure the strips,
-              // animate — split into the scheduler's four phases (see scheduleBuild) so
-              // simultaneous instances share two forced layouts instead of two each.
-              const makeJob = () => {
-                  // Off → a per-value seed makes the roll identical every play; on → truly
-                  // random each play. `rand` drives the start glyph, spin glyphs, direction.
-                  const rand = randomSpin ? Math.random : makeRng(hashSeed(label));
-                  let empty = false;
-                  let hostRect;
-                  let bg = "";
-                  let plans = [];
-                  const cells = [];
-                  const reels = [];
-                  let advances = [];
-                  return {
-                      cancelled: false,
-                      // Layout reads: every grapheme's kerned box (via a Range against the
-                      // real, hidden text run), the host origin, and the surface color.
-                      measure() {
-                          textWidth = textEl.getBoundingClientRect().width;
-                          const node = textEl.firstChild;
-                          if (!node || prefersReducedMotion()) {
-                              empty = true;
-                              return;
-                          }
-                          const toG = segmentWithOffsets(label);
-                          hostRect = host.getBoundingClientRect();
-                          // Below (or above, or beside) the fold at build time: nobody sees
-                          // this roll, so skip it entirely and show the resting text — a
-                          // dashboard's off-screen rows would otherwise all build reels and
-                          // run 750–1050ms WAAPI animations at onload for no visible benefit,
-                          // competing for main-thread time with the rows that *are* visible.
-                          // A synchronous rect check (reusing the read just above — no extra
-                          // layout) rather than IntersectionObserver: IO's first callback is
-                          // asynchronous (a task, not this microtask flush), so it can't gate
-                          // the very first build, and a plain viewport test is exactly what a
-                          // default-root IO would report anyway. The element is left at rest
-                          // if it's later scrolled into view — it was hidden at load either
-                          // way, so there's nothing to animate into.
-                          if (hostRect.bottom < 0 ||
-                              hostRect.top > window.innerHeight ||
-                              hostRect.right < 0 ||
-                              hostRect.left > window.innerWidth) {
-                              empty = true;
-                              return;
-                          }
-                          bg = resolveBackground(host);
-                          bgRef.current = bg;
-                          // Other-script letters spin through this value's own same-kind
-                          // glyphs, so a roll uses in-script characters (e.g. CJK through CJK).
-                          const letterPool = [
-                              ...new Set(toG.map((x) => x.g).filter((g) => glyphKind(g) === "letter")),
-                          ];
-                          // One Range reused across all graphemes — creating one per glyph
-                          // churns allocations on a path that reruns per value change.
-                          const range = document.createRange();
-                          plans = [];
-                          let digitIdx = 0;
-                          for (const grapheme of toG) {
-                              const isDigit = charsetOf(grapheme.g) === DIGITS;
-                              let cycles = 0;
-                              let reel;
-                              if (isDigit) {
-                                  const i = digitIdx++;
-                                  cycles = digitCycles?.[i] ?? 0;
-                                  if (digitFrom) {
-                                      // Odometer mode: roll from the supplied previous digit. An
-                                      // unchanged digit with no extra revolutions holds still.
-                                      const from = digitFrom[i] ?? grapheme.g;
-                                      reel =
-                                          from === grapheme.g && cycles === 0
-                                              ? null
-                                              : { from, fill: [] };
-                                  }
-                                  else {
-                                      reel = chooseReel(grapheme.g, null, letterPool, spinPool, rand);
-                                  }
-                              }
-                              else {
-                                  reel = chooseReel(grapheme.g, null, letterPool, spinPool, rand);
-                              }
-                              // Whitespace has no ink and never animates — skip it entirely.
-                              if (!reel && grapheme.g.trim() === "")
-                                  continue;
-                              range.setStart(node, grapheme.start);
-                              range.setEnd(node, grapheme.start + grapheme.g.length);
-                              plans.push({
-                                  g: grapheme.g,
-                                  reel,
-                                  rect: range.getBoundingClientRect(),
-                                  cycles,
-                              });
-                          }
-                      },
-                      // DOM writes: drop the previous value's reels and build this one's.
-                      mutate() {
-                          wipe();
-                          if (empty) {
-                              // Show the real (kerned) text; nothing animates.
-                              textEl.style.visibility = "visible";
-                              return;
-                          }
-                          // Hide the measured text; the cells are the visible, resting glyphs.
-                          textEl.style.visibility = "hidden";
-                          // Each rolling reel is one multi-line text node (O(1) DOM nodes per
-                          // reel, ~30× cheaper to build than a span per row — which matters for
-                          // the long strips counter mode spins through). Its rows are spaced by
-                          // the font's real line box, which can exceed `line-height` (notably
-                          // Safari/CoreText with tall serifs), so the strip is stepped by the
-                          // *measured* row advance rather than an assumed ROW_H — the landing
-                          // row then lines up in every engine.
-                          // Cells are collected in a fragment and attached with one
-                          // appendChild, so the live DOM is touched once per build.
-                          const frag = document.createDocumentFragment();
-                          for (const { g, reel, rect, cycles } of plans) {
-                              const cell = document.createElement("span");
-                              cell.setAttribute("aria-hidden", "true");
-                              const left = rect.left - hostRect.left;
-                              if (!reel) {
-                                  // A symbol (currency, separator, punctuation): render statically,
-                                  // at its own measured top (`line-height:1`, so this glyph's own
-                                  // box — not a shared ROW_H row — is what has to line up).
-                                  const top = rect.top - hostRect.top;
-                                  cell.style.cssText = `position:absolute;left:${left}px;top:${top}px;line-height:1;white-space:pre`;
-                                  cell.textContent = g;
-                                  frag.appendChild(cell);
-                                  cells.push(cell);
-                                  continue;
-                              }
-                              // A rolling cell's row box is the *host's* line box (both are one
-                              // line, `line-height: ROW_H`), not the grapheme's own measured Range
-                              // box — so it sits flush with the host's top, always. This matters
-                              // because a Range rect reflects a glyph's own font metrics, and in
-                              // Firefox a fallback font (e.g. CJK, when the host's font doesn't
-                              // cover it) can report a Range box that is *not* centered within the
-                              // shared line box the way the primary font's is (its ascent/descent
-                              // split differs) — anchoring on that rect's `top` would then place
-                              // the reel off by however far that glyph's box is decentered,
-                              // exactly reproducing Firefox's real-vs-hidden misalignment for
-                              // ideographs. The strip inside renders through that same shared line
-                              // box (same host font context), so whatever a glyph's own offset
-                              // from the row's top is, it is identical in the hidden text and in
-                              // the strip — no measurement of it is needed at all.
-                              //
-                              // `contain:strict` lets the engine clip the (often very tall)
-                              // strip to this fixed-size window and skip rasterizing its
-                              // off-screen rows.
-                              cell.style.cssText = `position:absolute;left:${left}px;top:0;width:${rect.width}px;height:${ROW_H}em;overflow:hidden;contain:strict;background:${bg}`;
-                              const roll = buildRoll(reel.from, g, direction, rand(), reel.fill, cycles);
-                              // Pad the strip past its landing row with the landing glyph so the
-                              // spring easing's overshoot slides through that glyph instead of
-                              // empty space (see padOvershoot).
-                              const { rows, firstRow, landRow } = padOvershoot(roll.rows, roll.startRow, roll.endRow);
-                              const strip = document.createElement("span");
-                              strip.style.cssText = `position:absolute;left:0;top:0;width:100%;white-space:pre;line-height:${ROW_H};will-change:transform`;
-                              strip.textContent = rows.join("\n");
-                              cell.appendChild(strip);
-                              frag.appendChild(cell);
-                              cells.push(cell);
-                              // randomSpin staggers each character's settle; otherwise all
-                              // settle as one.
-                              reels.push({
-                                  strip,
-                                  rowCount: rows.length,
-                                  landRow,
-                                  firstRow,
-                                  duration: rollDuration(randomSpin ? Math.random() : STEADY_COIN),
-                              });
-                          }
-                          layer.appendChild(frag);
-                          cellsRef.current = cells;
-                      },
-                      // Layout reads: the rendered row advance per strip — total height over
-                      // row count, so it reflects the real line box, not ROW_H.
-                      remeasure() {
-                          advances = reels.map((r) => r.strip.getBoundingClientRect().height / r.rowCount);
-                      },
-                      // Writes: land on the final glyph and stay (the reel itself is the
-                      // rest state), then play the roll. safeEasing falls back from CSS
-                      // linear() on engines that can't parse it.
-                      commit() {
-                          const settle = safeEasing(easing);
-                          reels.forEach((r, i) => {
-                              const adv = advances[i];
-                              const at = (row) => `translateY(${-(row * adv)}px)`;
-                              r.strip.style.transform = at(r.landRow);
-                              const anim = r.strip.animate([{ transform: at(r.firstRow) }, { transform: at(r.landRow) }], { duration: r.duration, easing: settle });
-                              animsRef.current.push(anim);
-                              // Release the composited layer once the roll settles — a page
-                              // with many slots would otherwise hold one persistent layer per
-                              // digit forever (memory + raster pressure that peaks right at
-                              // onload, when the most instances are animating at once). Wiped
-                              // on the next value change regardless (wipe() removes the whole
-                              // strip element and mutate() creates a fresh one, promoted
-                              // again), so this can't race a re-roll — it only ever touches a
-                              // strip that's done animating and staying put. Verified
-                              // pixel-identical before/after release in Chromium (screenshot
-                              // diff); Safari/Firefox need the orchestrator's eyes-on check,
-                              // since a real flicker there would be a regression this can't
-                              // detect from geometry alone.
-                              anim.finished.then(() => scheduleRelease(r.strip)).catch(() => { });
-                          });
-                      },
-                  };
-              };
-              // The hidden text run's width as of the last build — the cheap "did the
-              // text reflow" probe for the font-load rebuild below.
-              let textWidth = 0;
-              // Queue a (re)build, superseding one still waiting in the current flush.
-              let pending = null;
-              const build = () => {
-                  if (pending)
-                      pending.cancelled = true;
-                  pending = makeJob();
-                  scheduleBuild(pending);
-              };
-              build();
-              // Rebuild once fonts are ready (no-op if already loaded) — boxes first
-              // measured against a fallback font would otherwise leave the cells (and
-              // the cents group) mispositioned. Then clean up.
-              //
-              // Guarded the same way as the loadingdone handler below: rebuild only if
-              // the hidden text's measured width actually changed. Unguarded, this path
-              // rebuilds unconditionally on every mount where a font is mid-load —
-              // which for most apps means *every* SlotText restarts its roll mid-flight
-              // right at onload (a visible stutter), even when the eventual face is
-              // metric-compatible with the fallback (system fonts, tabular numbers) and
-              // the layout never actually moves.
-              let active = true;
-              const fonts = typeof document !== "undefined" ? document.fonts : null;
-              if (fonts && fonts.status !== "loaded") {
-                  fonts.ready.then(() => {
-                      if (!active)
-                          return;
-                      const now = textEl.getBoundingClientRect().width;
-                      if (now === textWidth)
-                          return;
-                      build();
-                  });
-              }
-              // `fonts.status` can read "loaded" before a face has even *started*
-              // loading — a face only starts when text first uses it, which can be this
-              // very mount (Firefox kicks the fetch off after these effects run, so the
-              // guard above sees "loaded" and never rebuilds). Catch late loads too:
-              // whenever a face finishes, rebuild — but only if the text actually
-              // reflowed, so unrelated font loads don't replay the roll.
-              let onFontsDone = null;
-              if (fonts) {
-                  onFontsDone = () => {
-                      if (!active)
-                          return;
-                      const now = textEl.getBoundingClientRect().width;
-                      if (now === textWidth)
-                          return;
-                      build();
-                  };
-                  fonts.addEventListener?.("loadingdone", onFontsDone);
-              }
-              return () => {
-                  active = false;
-                  if (pending)
-                      pending.cancelled = true;
-                  if (fonts && onFontsDone)
-                      fonts.removeEventListener?.("loadingdone", onFontsDone);
-                  wipe();
-              };
-          }, [label, direction, spinPool, randomSpin, digitCycles, digitFrom, easing]);
-          // Keep the baked surface color in sync with the surroundings. A reel cell is
-          // painted with the nearest opaque background so it hides the glyph beneath it;
-          // because the reels are only rebuilt when the *value* changes, a theme switch
-          // (same value, new surface) would otherwise leave every cell in the previous
-          // theme's color. A theme is usually applied by flipping a class or data-attr
-          // on <html>/<body>, often from a parent effect that runs *after* this
-          // component's effects — so we can't catch it within the same render. Instead,
-          // observe those roots (and the system color-scheme) and repaint the resting
-          // cells in place when the resolved surface actually moves — no re-roll. The
-          // background-equality guard makes unrelated mutations a cheap no-op.
-          useEffect(() => {
-              const repaint = () => {
-                  const host = hostRef.current;
-                  if (!host || cellsRef.current.length === 0)
-                      return;
-                  const bg = resolveBackground(host);
-                  if (bg === bgRef.current)
-                      return;
-                  bgRef.current = bg;
-                  for (const c of cellsRef.current) {
-                      if (c.style.background)
-                          c.style.background = bg;
-                  }
-              };
-              const obs = new MutationObserver(repaint);
-              const opts = { attributes: true };
-              obs.observe(document.documentElement, opts);
-              if (document.body)
-                  obs.observe(document.body, opts);
-              const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
-              mq?.addEventListener?.("change", repaint);
-              return () => {
-                  obs.disconnect();
-                  mq?.removeEventListener?.("change", repaint);
-              };
-          }, []);
-          return (React.createElement("span", { ref: hostRef, role: "img", "aria-label": label, dir: dir, className: className, style: {
-                  position: "relative",
-                  display: "inline-block",
-                  whiteSpace: "pre",
-                  lineHeight: ROW_H,
-                  fontKerning: "normal",
-                  textRendering: "optimizeLegibility",
-                  ...style,
-              } },
-              React.createElement("span", { ref: textRef }, label),
-              React.createElement("span", { ref: layerRef, "aria-hidden": "true", style: { position: "absolute", left: 0, top: 0, pointerEvents: "none" } })));
-      }
-
-      // ---- SlotLetter.tsx ----------------------------------------------------
-      function SlotLetter({ char, direction = "both", spinPool, randomSpin = false, className, style, }) {
-          const ch = Array.from(String(char))[0] ?? "";
-          return (React.createElement(SlotText, { text: ch, direction: direction, spinPool: spinPool, randomSpin: randomSpin, className: className, style: style }));
-      }
-
-      // ---- SlotNumber.tsx ----------------------------------------------------
-      /**
-       * sloteffect — SlotNumber.
-       *
-       * Convenience wrapper that formats a number with `Intl.NumberFormat` (any
-       * style: currency, percent, compact…) plus an optional suffix, then animates
-       * the resulting string with `SlotText`. Digits roll; separators, symbols, and
-       * the suffix stay static.
-       *
-       * Two opt-in flourishes use `Intl.NumberFormat.formatToParts` to locate each
-       * digit's place value. `cents` renders the two fractional digits smaller and
-       * baseline-aligned (price typography). `counter` rolls the digits like the
-       * wheels of a gear-reduction odometer: each digit advances from the *previous*
-       * value by however many of its own place-steps the value crossed, so the low
-       * digits blur while the ten-thousands and up barely move.
-       */
-
-      function SlotNumber({ value, format, locales = "en-US", suffix = "", direction = "both", randomSpin = false, cents = false, counter = false, className, style, }) {
-          // Track the previous value so counter mode can roll from it. Updated after
-          // commit (not during render) so it's correct under StrictMode double-renders.
-          const prevRef = useRef(typeof value === "number" ? value : 0);
-          useEffect(() => {
-              if (typeof value === "number")
-                  prevRef.current = value;
-          });
-          // Memoized so the formatted parts and odometer arrays keep a stable identity
-          // across unrelated re-renders (only changing when an input does) — which keeps
-          // an in-progress roll from being wiped and restarted.
-          const plan = useMemo(() => {
-              if (typeof value !== "number" && typeof value !== "bigint")
-                  return null;
-              const opts = cents
-                  ? { ...format, minimumFractionDigits: 2, maximumFractionDigits: 2 }
-                  : (format ?? {});
-              const parts = new Intl.NumberFormat(locales, opts).formatToParts(value);
-              // Split into the integer side (everything up to and including the decimal
-              // point) and the fractional "cents" digits.
-              let head = "";
-              let frac = "";
-              let intDigits = 0;
-              for (const p of parts) {
-                  if (p.type === "fraction")
-                      frac += p.value;
-                  else
-                      head += p.value;
-                  if (p.type === "integer")
-                      intDigits += p.value.length;
-              }
-              const fracDigits = frac.length;
-              // Per-digit odometer plan: the glyph each digit rolls from and how many
-              // extra revolutions, mapped to the digit's power-of-ten place.
-              const headFrom = [];
-              const headCycles = [];
-              const fracFrom = [];
-              const fracCycles = [];
-              let odometerDir = direction;
-              const odometer = counter && typeof value === "number" && Number.isFinite(value);
-              if (odometer) {
-                  // Work in the smallest displayed unit so place 0 is the last fraction digit.
-                  const scale = 10 ** fracDigits;
-                  const cur = Math.round(value * scale);
-                  const prev = Math.round(prevRef.current * scale);
-                  odometerDir = cur >= prev ? "up" : "down";
-                  let i = 0;
-                  for (const p of parts) {
-                      if (p.type === "integer") {
-                          for (const _ of p.value) {
-                              const d = odometerDigit(prev, cur, intDigits - 1 - i++ + fracDigits);
-                              headFrom.push(d.from);
-                              headCycles.push(d.cycles);
-                          }
-                      }
-                      else if (p.type === "fraction") {
-                          for (let k = 0; k < p.value.length; k++) {
-                              const d = odometerDigit(prev, cur, fracDigits - 1 - k);
-                              fracFrom.push(d.from);
-                              fracCycles.push(d.cycles);
-                          }
-                      }
-                  }
-              }
-              return {
-                  head,
-                  frac,
-                  headFrom,
-                  headCycles,
-                  fracFrom,
-                  fracCycles,
-                  allFrom: [...headFrom, ...fracFrom],
-                  allCycles: [...headCycles, ...fracCycles],
-                  odometerDir,
-                  odometer,
-              };
-          }, [value, format, locales, cents, counter, direction]);
-          // A preformatted string passes through verbatim — no part-aware features.
-          if (plan === null) {
-              return (React.createElement(SlotText, { text: String(value) + suffix, direction: direction, randomSpin: randomSpin, className: className, style: style }));
-          }
-          const { head, frac, odometer, odometerDir } = plan;
-          // Counter mode spins low digits fast; its gentler settle reads better.
-          const easing = counter ? SLOT_EASING_SOFT : undefined;
-          // Without the cents treatment the whole number is a single reel.
-          if (!cents || !frac) {
-              return (React.createElement(SlotText, { text: head + frac + suffix, direction: odometerDir, randomSpin: randomSpin, digitCycles: odometer ? plan.allCycles : undefined, digitFrom: odometer ? plan.allFrom : undefined, easing: easing, className: className, style: style }));
-          }
-          // Cents: a smaller fractional reel sits baseline-aligned beside the integer
-          // part; both are leaves of one labelled container so it reads as one number.
-          return (React.createElement("span", { role: "img", "aria-label": head + frac + suffix, className: className, style: { display: "inline-block", ...style } },
-              React.createElement(SlotText, { text: head, direction: odometerDir, randomSpin: randomSpin, digitCycles: odometer ? plan.headCycles : undefined, digitFrom: odometer ? plan.headFrom : undefined, easing: easing }),
-              React.createElement(SlotText, { text: frac, direction: odometerDir, randomSpin: randomSpin, digitCycles: odometer ? plan.fracCycles : undefined, digitFrom: odometer ? plan.fracFrom : undefined, easing: easing, style: { fontSize: "0.9em" } }),
-              suffix ? React.createElement("span", null, suffix) : null));
-      }
-
-      // ---- showcase.jsx ------------------------------------------------------
-      "use strict";
-      /**
-       * showcase.jsx — the showcase's hand-written demo app (controls, cards, i18n).
-       *
-       * Source of truth for everything in index.html's script other than the inline
-       * library port. `bun run build:index` transpiles this (JSX → plain JS) together
-       * with src/ and splices the result into index.html — no in-browser compiler.
-       * React comes from the page's UMD globals, so there are no imports here.
-       */
-      const { useState, useEffect, useMemo, useRef, useLayoutEffect } = React;
-      // ---- demo plumbing ----------------------------------------------------
-      const STRINGS = {
-          en: {
-              lang: "中文",
-              tagline: "Slot-machine-style rolls for numbers, letters, and text in React. Dependency-free, accessible, reduced-motion aware.",
-              theme: "Theme",
-              direction: "Direction",
-              dir: { both: "Both", up: "Up", down: "Down" },
-              randomSpin: "Random spin",
-              counter: "Counter",
-              scrub: "Value",
-              onOff: { off: "Off", on: "On" },
-              numberEyebrow: "SlotNumber",
-              numberCtx: "Any number type — currency, percent, compact, negatives — via Intl.NumberFormat. Digits roll; the cents roll smaller and bottom-aligned.",
-              counterEyebrow: "SlotNumber · Counter",
-              counterCtx: "Scrub the slider: the low digits blur like a gear-reduction counter while the ten-thousands and up turn slowly. It rolls only while you scrub.",
-              letterEyebrow: "SlotLetter",
-              letterCtx: "A single character rolling through its alphabet, wrapping around.",
-              textEyebrow: "SlotText",
-              textCtx: "Any script — Latin, Japanese, Traditional Chinese. Each grapheme rolls; spacing stays natural.",
-              install: "Install",
-              usage: "Usage",
-          },
-          zh: {
-              lang: "EN",
-              tagline: "為 React 打造的拉霸機式數字滾動效果。零依賴、可存取、並支援減少動態偏好。",
-              theme: "主題",
-              direction: "方向",
-              dir: { both: "雙向", up: "向上", down: "向下" },
-              randomSpin: "隨機滾動",
-              counter: "計數器",
-              scrub: "數值",
-              onOff: { off: "關", on: "開" },
-              numberEyebrow: "SlotNumber",
-              numberCtx: "任何數字類型——貨幣、百分比、精簡格式、負數——透過 Intl.NumberFormat。數字滾動；角分以較小字級並靠底對齊滾動。",
-              counterEyebrow: "SlotNumber · 計數器",
-              counterCtx: "拖動滑桿：低位數字像減速齒輪計數器般飛轉，萬位以上則緩緩轉動。僅在拖動時滾動。",
-              letterEyebrow: "SlotLetter",
-              letterCtx: "單一字元在字母表中循環滾動。",
-              textEyebrow: "SlotText",
-              textCtx: "任何文字——拉丁、日文、繁體中文。每個字元各自滾動，排版自然。",
-              install: "安裝",
-              usage: "用法",
-          },
+        }
       };
-      // Usage snippets shown in each card's "?" tooltip (code, not localized).
-      const USAGE = {
-          number: '<SlotNumber value={1234.56} format={{ style: "currency", currency: "USD" }} cents />',
-          counter: '<SlotNumber value={value} format={{ style: "currency", currency: "USD" }} cents counter />',
-          letter: '<SlotLetter char="Q" direction="down" />',
-          text: '<SlotText text="東京タワー" direction="both" />',
-      };
-      const NUMBERS = [1234.56, 13190.05, 597.99, 5970000.5, 81293.2, 42.07];
-      const LETTERS = ["A", "Q", "Z", "M", "E", "R", "S"];
-      // English mode mixes Latin (incl. a Title-case word), Japanese, and
-      // Traditional Chinese; Mandarin mode spins everyday Traditional Chinese.
-      const WORDS_EN = ["VOYAGE", "Harbor", "QUARTZ", "GARDEN", "東京タワー", "臺灣"];
-      const WORDS_ZH = ["春天", "圖書館", "海洋", "音樂會", "故宮"];
-      const PAUSE = 1900;
-      function useCycle(values) {
-          const [i, setI] = useState(0);
-          useEffect(() => {
-              const id = setInterval(() => setI((p) => (p + 1) % values.length), PAUSE);
-              return () => clearInterval(id);
-          }, [values.length]);
-          return values[i % values.length];
+    };
+    let textWidth = 0;
+    const build = () => scheduleBuild(pool, makeJob());
+    build();
+    const unsubscribe = onFontsLoaded(() => {
+      if (textEl.getBoundingClientRect().width !== textWidth)
+        build();
+    });
+    return () => {
+      cancelBuild(pool);
+      unsubscribe();
+    };
+  }, [label, direction, spinPool, randomSpin, digitCycles, digitFrom, easing]);
+  useLayoutEffect(() => {
+    const pool = poolRef.current;
+    return () => {
+      trim(pool.reels, 0);
+      trim(pool.statics, 0);
+    };
+  }, []);
+  return React.createElement("span", {
+    ref: hostRef,
+    role: "img",
+    "aria-label": label,
+    dir,
+    className,
+    style: style ? { ...HOST_STYLE, ...style } : HOST_STYLE
+  }, React.createElement("span", null, label));
+}
+
+// ---- SlotLetter.tsx ----------------------------------------------------
+function SlotLetter({
+  char,
+  direction = "both",
+  spinPool,
+  randomSpin = false,
+  className,
+  style
+}) {
+  const ch = Array.from(String(char))[0] ?? "";
+  return React.createElement(SlotText, {
+    text: ch,
+    direction,
+    spinPool,
+    randomSpin,
+    className,
+    style
+  });
+}
+
+// ---- SlotNumber.tsx ----------------------------------------------------
+const FORMATTERS = new Map;
+const MAX_FORMATTERS = 64;
+function formatterFor(locales, options) {
+  const key = JSON.stringify([locales, options]);
+  let formatter = FORMATTERS.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locales, options);
+    if (FORMATTERS.size >= MAX_FORMATTERS)
+      FORMATTERS.clear();
+    FORMATTERS.set(key, formatter);
+  }
+  return formatter;
+}
+function SlotNumber({
+  value,
+  format,
+  locales = "en-US",
+  suffix = "",
+  direction = "both",
+  randomSpin = false,
+  cents = false,
+  counter = false,
+  className,
+  style
+}) {
+  const prevRef = useRef(typeof value === "number" ? value : 0);
+  useEffect(() => {
+    if (typeof value === "number")
+      prevRef.current = value;
+  });
+  const plan = useMemo(() => {
+    if (typeof value !== "number" && typeof value !== "bigint")
+      return null;
+    const opts = cents ? { ...format, minimumFractionDigits: 2, maximumFractionDigits: 2 } : format ?? {};
+    const parts = formatterFor(locales, opts).formatToParts(value);
+    let head = "";
+    let frac = "";
+    let intDigits = 0;
+    for (const p of parts) {
+      if (p.type === "fraction")
+        frac += p.value;
+      else
+        head += p.value;
+      if (p.type === "integer")
+        intDigits += p.value.length;
+    }
+    const fracDigits = frac.length;
+    const headFrom = [];
+    const headCycles = [];
+    const fracFrom = [];
+    const fracCycles = [];
+    let odometerDir = direction;
+    const odometer = counter && typeof value === "number" && Number.isFinite(value);
+    if (odometer) {
+      const scale = 10 ** fracDigits;
+      const cur = Math.round(value * scale);
+      const prev = Math.round(prevRef.current * scale);
+      odometerDir = cur >= prev ? "up" : "down";
+      let i = 0;
+      for (const p of parts) {
+        if (p.type === "integer") {
+          for (const _ of p.value) {
+            const d = odometerDigit(prev, cur, intDigits - 1 - i++ + fracDigits);
+            headFrom.push(d.from);
+            headCycles.push(d.cycles);
+          }
+        } else if (p.type === "fraction") {
+          for (let k = 0;k < p.value.length; k++) {
+            const d = odometerDigit(prev, cur, fracDigits - 1 - k);
+            fracFrom.push(d.from);
+            fracCycles.push(d.cycles);
+          }
+        }
       }
-      function DirectionControl({ value, onChange, t }) {
-          return (React.createElement("div", null,
-              React.createElement("span", { className: "seg-label" }, t.direction),
-              React.createElement("div", { className: "seg", role: "group", "aria-label": t.direction }, ["both", "up", "down"].map((o) => (React.createElement("button", { key: o, type: "button", className: "seg-btn" + (value === o ? " active" : ""), "aria-pressed": value === o, onClick: () => onChange(o) }, t.dir[o]))))));
-      }
-      function ToggleControl({ value, onChange, label, t }) {
-          return (React.createElement("div", null,
-              React.createElement("span", { className: "seg-label" }, label),
-              React.createElement("div", { className: "seg", role: "group", "aria-label": label }, [false, true].map((v) => (React.createElement("button", { key: String(v), type: "button", className: "seg-btn" + (value === v ? " active" : ""), "aria-pressed": value === v, onClick: () => onChange(v) }, v ? t.onOff.on : t.onOff.off))))));
-      }
-      // The "?" usage tooltip shared by every card header.
-      function HelpTip({ eyebrow, usage, t }) {
-          const tipId = "tip-" + eyebrow;
-          return (React.createElement("span", { className: "help" },
-              React.createElement("button", { type: "button", className: "help-btn", "aria-label": t.usage, "aria-describedby": tipId },
-                  React.createElement("span", { className: "help-dot", "aria-hidden": "true" }, "?")),
-              React.createElement("span", { className: "tip", role: "tooltip", id: tipId },
-                  React.createElement("span", { className: "tip-label" }, t.usage),
-                  React.createElement("code", { className: "tip-code" }, usage))));
-      }
-      function DemoCard({ eyebrow, context, dir, setDir, randomSpin, setRandomSpin, t, usage, children, }) {
-          return (React.createElement("section", { className: "card" },
-              React.createElement("div", { className: "card-head" },
-                  React.createElement("p", { className: "eyebrow" }, eyebrow),
-                  React.createElement(HelpTip, { eyebrow: eyebrow, usage: usage, t: t })),
-              React.createElement("div", { className: "hero" }, children),
-              React.createElement("p", { className: "context" }, context),
-              React.createElement("div", { className: "controls" },
-                  React.createElement(DirectionControl, { value: dir, onChange: setDir, t: t }),
-                  React.createElement(ToggleControl, { value: randomSpin, onChange: setRandomSpin, label: t.randomSpin, t: t }))));
-      }
-      // e × 10^6 → π × 10^6, in integer cents (avoids slider float drift).
-      const COUNTER_MIN = 271828182; // $2,718,281.82
-      const COUNTER_MAX = 314159265; // $3,141,592.65
-      const MONEY_FMT = { style: "currency", currency: "USD" };
-      // Scrubbable odometer. Counter mode rolls from the previous value, so it
-      // sits still on load and rolls only as the slider moves — the low digits
-      // blurring while the ten-thousands and up barely turn.
-      function CounterDemo({ t }) {
-          const [cents, setCents] = useState(COUNTER_MIN);
-          const [counter, setCounter] = useState(true);
-          return (React.createElement("section", { className: "card" },
-              React.createElement("div", { className: "card-head" },
-                  React.createElement("p", { className: "eyebrow" }, t.counterEyebrow),
-                  React.createElement(HelpTip, { eyebrow: t.counterEyebrow, usage: USAGE.counter, t: t })),
-              React.createElement("div", { className: "hero" },
-                  React.createElement(SlotNumber, { value: cents / 100, format: MONEY_FMT, cents: true, counter: counter, randomSpin: false })),
-              React.createElement("p", { className: "context" }, t.counterCtx),
-              React.createElement("div", { className: "controls" },
-                  React.createElement("div", { className: "slider-wrap" },
-                      React.createElement("span", { className: "seg-label" }, t.scrub),
-                      React.createElement("input", { type: "range", className: "slider", min: COUNTER_MIN, max: COUNTER_MAX, step: "1", value: cents, onChange: (e) => setCents(+e.target.value), "aria-label": t.scrub })),
-                  React.createElement(ToggleControl, { value: counter, onChange: setCounter, label: t.counter, t: t }))));
-      }
-      const store = {
-          get(k, fb) {
-              try {
-                  return localStorage.getItem(k) ?? fb;
-              }
-              catch {
-                  return fb;
-              }
-          },
-          set(k, v) {
-              try {
-                  localStorage.setItem(k, v);
-              }
-              catch { }
-          },
-      };
-      function App() {
-          const [theme, setTheme] = useState(() => store.get("se-theme", "dark"));
-          const [lang, setLang] = useState(() => store.get("se-lang", "en"));
-          const [numDir, setNumDir] = useState("both");
-          const [letterDir, setLetterDir] = useState("both");
-          const [textDir, setTextDir] = useState("both");
-          const [numRandom, setNumRandom] = useState(false);
-          const [letterRandom, setLetterRandom] = useState(false);
-          const [textRandom, setTextRandom] = useState(false);
-          useEffect(() => {
-              document.documentElement.setAttribute("data-theme", theme);
-              document.documentElement.setAttribute("lang", lang);
-              store.set("se-theme", theme);
-              store.set("se-lang", lang);
-          }, [theme, lang]);
-          const t = STRINGS[lang];
-          const numValue = useCycle(NUMBERS);
-          const letterValue = useCycle(LETTERS);
-          const textValue = useCycle(lang === "zh" ? WORDS_ZH : WORDS_EN);
-          return (React.createElement(React.Fragment, null,
-              React.createElement("header", { className: "site" },
-                  React.createElement("div", null,
-                      React.createElement("h1", { className: "wordmark" }, "sloteffect"),
-                      React.createElement("p", { className: "tagline" }, t.tagline)),
-                  React.createElement("div", { className: "toolbar" },
-                      React.createElement("button", { type: "button", className: "lang-btn", onClick: () => setLang(lang === "en" ? "zh" : "en"), "aria-label": "Toggle language" }, t.lang),
-                      React.createElement("button", { type: "button", className: "icon-btn", onClick: () => setTheme(theme === "dark" ? "light" : "dark"), "aria-label": t.theme }, theme === "dark" ? "☀" : "☾"))),
-              React.createElement(DemoCard, { eyebrow: t.numberEyebrow, context: t.numberCtx, dir: numDir, setDir: setNumDir, randomSpin: numRandom, setRandomSpin: setNumRandom, usage: USAGE.number, t: t },
-                  React.createElement(SlotNumber, { value: numValue, format: { style: "currency", currency: "USD" }, cents: true, direction: numDir, randomSpin: numRandom })),
-              React.createElement(CounterDemo, { t: t }),
-              React.createElement(DemoCard, { eyebrow: t.textEyebrow, context: t.textCtx, dir: textDir, setDir: setTextDir, randomSpin: textRandom, setRandomSpin: setTextRandom, usage: USAGE.text, t: t },
-                  React.createElement(SlotText, { text: textValue, direction: textDir, randomSpin: textRandom })),
-              React.createElement(DemoCard, { eyebrow: t.letterEyebrow, context: t.letterCtx, dir: letterDir, setDir: setLetterDir, randomSpin: letterRandom, setRandomSpin: setLetterRandom, usage: USAGE.letter, t: t },
-                  React.createElement(SlotLetter, { char: letterValue, direction: letterDir, randomSpin: letterRandom })),
-              React.createElement("footer", { className: "site" },
-                  React.createElement("a", { href: "https://www.npmjs.com/package/sloteffect" }, "npm"),
-                  React.createElement("a", { href: "https://github.com/jauderho/sloteffect" }, "GitHub"),
-                  React.createElement("span", { style: { color: "var(--text3)" } },
-                      t.install,
-                      ": ",
-                      React.createElement("code", null, "npm i sloteffect")))));
-      }
-      ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App, null));
+    }
+    return {
+      head,
+      frac,
+      headFrom,
+      headCycles,
+      fracFrom,
+      fracCycles,
+      allFrom: [...headFrom, ...fracFrom],
+      allCycles: [...headCycles, ...fracCycles],
+      odometerDir,
+      odometer
+    };
+  }, [value, format, locales, cents, counter, direction]);
+  if (plan === null) {
+    return React.createElement(SlotText, {
+      text: String(value) + suffix,
+      direction,
+      randomSpin,
+      className,
+      style
+    });
+  }
+  const { head, frac, odometer, odometerDir } = plan;
+  const easing = counter ? SLOT_EASING_SOFT : undefined;
+  if (!cents || !frac) {
+    return React.createElement(SlotText, {
+      text: head + frac + suffix,
+      direction: odometerDir,
+      randomSpin,
+      digitCycles: odometer ? plan.allCycles : undefined,
+      digitFrom: odometer ? plan.allFrom : undefined,
+      easing,
+      className,
+      style
+    });
+  }
+  return React.createElement("span", {
+    role: "img",
+    "aria-label": head + frac + suffix,
+    className,
+    style: { display: "inline-block", ...style }
+  }, React.createElement(SlotText, {
+    text: head,
+    direction: odometerDir,
+    randomSpin,
+    digitCycles: odometer ? plan.headCycles : undefined,
+    digitFrom: odometer ? plan.headFrom : undefined,
+    easing
+  }), React.createElement(SlotText, {
+    text: frac,
+    direction: odometerDir,
+    randomSpin,
+    digitCycles: odometer ? plan.fracCycles : undefined,
+    digitFrom: odometer ? plan.fracFrom : undefined,
+    easing,
+    style: { fontSize: "0.9em" }
+  }), suffix ? React.createElement("span", null, suffix) : null);
+}
+
+// ---- showcase.jsx ------------------------------------------------------
+const { useState, useEffect, useMemo, useRef, useLayoutEffect } = React;
+const STRINGS = {
+  en: {
+    lang: "中文",
+    tagline: "Slot-machine-style rolls for numbers, letters, and text in React. Dependency-free, accessible, reduced-motion aware.",
+    theme: "Theme",
+    direction: "Direction",
+    dir: { both: "Both", up: "Up", down: "Down" },
+    randomSpin: "Random spin",
+    counter: "Counter",
+    scrub: "Value",
+    onOff: { off: "Off", on: "On" },
+    numberEyebrow: "SlotNumber",
+    numberCtx: "Any number type — currency, percent, compact, negatives — via Intl.NumberFormat. Digits roll; the cents roll smaller and bottom-aligned.",
+    counterEyebrow: "SlotNumber · Counter",
+    counterCtx: "Scrub the slider: the low digits blur like a gear-reduction counter while the ten-thousands and up turn slowly. It rolls only while you scrub.",
+    letterEyebrow: "SlotLetter",
+    letterCtx: "A single character rolling through its alphabet, wrapping around.",
+    textEyebrow: "SlotText",
+    textCtx: "Any script — Latin, Japanese, Traditional Chinese. Each grapheme rolls; spacing stays natural.",
+    install: "Install",
+    usage: "Usage"
+  },
+  zh: {
+    lang: "EN",
+    tagline: "為 React 打造的拉霸機式數字滾動效果。零依賴、可存取、並支援減少動態偏好。",
+    theme: "主題",
+    direction: "方向",
+    dir: { both: "雙向", up: "向上", down: "向下" },
+    randomSpin: "隨機滾動",
+    counter: "計數器",
+    scrub: "數值",
+    onOff: { off: "關", on: "開" },
+    numberEyebrow: "SlotNumber",
+    numberCtx: "任何數字類型——貨幣、百分比、精簡格式、負數——透過 Intl.NumberFormat。數字滾動；角分以較小字級並靠底對齊滾動。",
+    counterEyebrow: "SlotNumber · 計數器",
+    counterCtx: "拖動滑桿：低位數字像減速齒輪計數器般飛轉，萬位以上則緩緩轉動。僅在拖動時滾動。",
+    letterEyebrow: "SlotLetter",
+    letterCtx: "單一字元在字母表中循環滾動。",
+    textEyebrow: "SlotText",
+    textCtx: "任何文字——拉丁、日文、繁體中文。每個字元各自滾動，排版自然。",
+    install: "安裝",
+    usage: "用法"
+  }
+};
+const USAGE = {
+  number: '<SlotNumber value={1234.56} format={{ style: "currency", currency: "USD" }} cents />',
+  counter: '<SlotNumber value={value} format={{ style: "currency", currency: "USD" }} cents counter />',
+  letter: '<SlotLetter char="Q" direction="down" />',
+  text: '<SlotText text="東京タワー" direction="both" />'
+};
+const NUMBERS = [1234.56, 13190.05, 597.99, 5970000.5, 81293.2, 42.07];
+const LETTERS = ["A", "Q", "Z", "M", "E", "R", "S"];
+const WORDS_EN = ["VOYAGE", "Harbor", "QUARTZ", "GARDEN", "東京タワー", "臺灣"];
+const WORDS_ZH = ["春天", "圖書館", "海洋", "音樂會", "故宮"];
+const PAUSE = 1900;
+function useCycle(values) {
+  const [i, setI] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setI((p) => (p + 1) % values.length), PAUSE);
+    return () => clearInterval(id);
+  }, [values.length]);
+  return values[i % values.length];
+}
+function DirectionControl({ value, onChange, t }) {
+  return React.createElement("div", null, React.createElement("span", {
+    className: "seg-label"
+  }, t.direction), React.createElement("div", {
+    className: "seg",
+    role: "group",
+    "aria-label": t.direction
+  }, ["both", "up", "down"].map((o) => React.createElement("button", {
+    key: o,
+    type: "button",
+    className: "seg-btn" + (value === o ? " active" : ""),
+    "aria-pressed": value === o,
+    onClick: () => onChange(o)
+  }, t.dir[o]))));
+}
+function ToggleControl({ value, onChange, label, t }) {
+  return React.createElement("div", null, React.createElement("span", {
+    className: "seg-label"
+  }, label), React.createElement("div", {
+    className: "seg",
+    role: "group",
+    "aria-label": label
+  }, [false, true].map((v) => React.createElement("button", {
+    key: String(v),
+    type: "button",
+    className: "seg-btn" + (value === v ? " active" : ""),
+    "aria-pressed": value === v,
+    onClick: () => onChange(v)
+  }, v ? t.onOff.on : t.onOff.off))));
+}
+function HelpTip({ eyebrow, usage, t }) {
+  const tipId = "tip-" + eyebrow;
+  return React.createElement("span", {
+    className: "help"
+  }, React.createElement("button", {
+    type: "button",
+    className: "help-btn",
+    "aria-label": t.usage,
+    "aria-describedby": tipId
+  }, React.createElement("span", {
+    className: "help-dot",
+    "aria-hidden": "true"
+  }, "?")), React.createElement("span", {
+    className: "tip",
+    role: "tooltip",
+    id: tipId
+  }, React.createElement("span", {
+    className: "tip-label"
+  }, t.usage), React.createElement("code", {
+    className: "tip-code"
+  }, usage)));
+}
+function DemoCard({
+  eyebrow,
+  context,
+  dir,
+  setDir,
+  randomSpin,
+  setRandomSpin,
+  t,
+  usage,
+  children
+}) {
+  return React.createElement("section", {
+    className: "card"
+  }, React.createElement("div", {
+    className: "card-head"
+  }, React.createElement("p", {
+    className: "eyebrow"
+  }, eyebrow), React.createElement(HelpTip, {
+    eyebrow,
+    usage,
+    t
+  })), React.createElement("div", {
+    className: "hero"
+  }, children), React.createElement("p", {
+    className: "context"
+  }, context), React.createElement("div", {
+    className: "controls"
+  }, React.createElement(DirectionControl, {
+    value: dir,
+    onChange: setDir,
+    t
+  }), React.createElement(ToggleControl, {
+    value: randomSpin,
+    onChange: setRandomSpin,
+    label: t.randomSpin,
+    t
+  })));
+}
+const COUNTER_MIN = 271828182;
+const COUNTER_MAX = 314159265;
+const MONEY_FMT = { style: "currency", currency: "USD" };
+function CounterDemo({ t }) {
+  const [cents, setCents] = useState(COUNTER_MIN);
+  const [counter, setCounter] = useState(true);
+  return React.createElement("section", {
+    className: "card"
+  }, React.createElement("div", {
+    className: "card-head"
+  }, React.createElement("p", {
+    className: "eyebrow"
+  }, t.counterEyebrow), React.createElement(HelpTip, {
+    eyebrow: t.counterEyebrow,
+    usage: USAGE.counter,
+    t
+  })), React.createElement("div", {
+    className: "hero"
+  }, React.createElement(SlotNumber, {
+    value: cents / 100,
+    format: MONEY_FMT,
+    cents: true,
+    counter,
+    randomSpin: false
+  })), React.createElement("p", {
+    className: "context"
+  }, t.counterCtx), React.createElement("div", {
+    className: "controls"
+  }, React.createElement("div", {
+    className: "slider-wrap"
+  }, React.createElement("span", {
+    className: "seg-label"
+  }, t.scrub), React.createElement("input", {
+    type: "range",
+    className: "slider",
+    min: COUNTER_MIN,
+    max: COUNTER_MAX,
+    step: "1",
+    value: cents,
+    onChange: (e) => setCents(+e.target.value),
+    "aria-label": t.scrub
+  })), React.createElement(ToggleControl, {
+    value: counter,
+    onChange: setCounter,
+    label: t.counter,
+    t
+  })));
+}
+const store = {
+  get(k, fb) {
+    try {
+      return localStorage.getItem(k) ?? fb;
+    } catch {
+      return fb;
+    }
+  },
+  set(k, v) {
+    try {
+      localStorage.setItem(k, v);
+    } catch {}
+  }
+};
+function App() {
+  const [theme, setTheme] = useState(() => store.get("se-theme", "dark"));
+  const [lang, setLang] = useState(() => store.get("se-lang", "en"));
+  const [numDir, setNumDir] = useState("both");
+  const [letterDir, setLetterDir] = useState("both");
+  const [textDir, setTextDir] = useState("both");
+  const [numRandom, setNumRandom] = useState(false);
+  const [letterRandom, setLetterRandom] = useState(false);
+  const [textRandom, setTextRandom] = useState(false);
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.setAttribute("lang", lang);
+    store.set("se-theme", theme);
+    store.set("se-lang", lang);
+  }, [theme, lang]);
+  const t = STRINGS[lang];
+  const numValue = useCycle(NUMBERS);
+  const letterValue = useCycle(LETTERS);
+  const textValue = useCycle(lang === "zh" ? WORDS_ZH : WORDS_EN);
+  return React.createElement(React.Fragment, null, React.createElement("header", {
+    className: "site"
+  }, React.createElement("div", null, React.createElement("h1", {
+    className: "wordmark"
+  }, "sloteffect"), React.createElement("p", {
+    className: "tagline"
+  }, t.tagline)), React.createElement("div", {
+    className: "toolbar"
+  }, React.createElement("button", {
+    type: "button",
+    className: "lang-btn",
+    onClick: () => setLang(lang === "en" ? "zh" : "en"),
+    "aria-label": "Toggle language"
+  }, t.lang), React.createElement("button", {
+    type: "button",
+    className: "icon-btn",
+    onClick: () => setTheme(theme === "dark" ? "light" : "dark"),
+    "aria-label": t.theme
+  }, theme === "dark" ? "☀" : "☾"))), React.createElement(DemoCard, {
+    eyebrow: t.numberEyebrow,
+    context: t.numberCtx,
+    dir: numDir,
+    setDir: setNumDir,
+    randomSpin: numRandom,
+    setRandomSpin: setNumRandom,
+    usage: USAGE.number,
+    t
+  }, React.createElement(SlotNumber, {
+    value: numValue,
+    format: { style: "currency", currency: "USD" },
+    cents: true,
+    direction: numDir,
+    randomSpin: numRandom
+  })), React.createElement(CounterDemo, {
+    t
+  }), React.createElement(DemoCard, {
+    eyebrow: t.textEyebrow,
+    context: t.textCtx,
+    dir: textDir,
+    setDir: setTextDir,
+    randomSpin: textRandom,
+    setRandomSpin: setTextRandom,
+    usage: USAGE.text,
+    t
+  }, React.createElement(SlotText, {
+    text: textValue,
+    direction: textDir,
+    randomSpin: textRandom
+  })), React.createElement(DemoCard, {
+    eyebrow: t.letterEyebrow,
+    context: t.letterCtx,
+    dir: letterDir,
+    setDir: setLetterDir,
+    randomSpin: letterRandom,
+    setRandomSpin: setLetterRandom,
+    usage: USAGE.letter,
+    t
+  }, React.createElement(SlotLetter, {
+    char: letterValue,
+    direction: letterDir,
+    randomSpin: letterRandom
+  })), React.createElement("footer", {
+    className: "site"
+  }, React.createElement("a", {
+    href: "https://www.npmjs.com/package/sloteffect"
+  }, "npm"), React.createElement("a", {
+    href: "https://github.com/jauderho/sloteffect"
+  }, "GitHub"), React.createElement("span", {
+    style: { color: "var(--text3)" }
+  }, t.install, ": ", React.createElement("code", null, "npm i sloteffect"))));
+}
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App, null));
       // === END GENERATED ===
     </script>
   </body>

@@ -54,6 +54,26 @@ export interface SlotNumberProps {
   style?: CSSProperties;
 }
 
+// Constructing an Intl.NumberFormat costs several times more than formatting with
+// one, and a page of counters shares a handful of formats — so cache them.
+const FORMATTERS = new Map<string, Intl.NumberFormat>();
+/** Bound on {@link FORMATTERS}, in case a caller generates formats endlessly. */
+const MAX_FORMATTERS = 64;
+
+function formatterFor(
+  locales: string | string[],
+  options: Intl.NumberFormatOptions,
+): Intl.NumberFormat {
+  const key = JSON.stringify([locales, options]);
+  let formatter = FORMATTERS.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locales, options);
+    if (FORMATTERS.size >= MAX_FORMATTERS) FORMATTERS.clear();
+    FORMATTERS.set(key, formatter);
+  }
+  return formatter;
+}
+
 export function SlotNumber({
   value,
   format,
@@ -81,7 +101,7 @@ export function SlotNumber({
     const opts: Intl.NumberFormatOptions = cents
       ? { ...format, minimumFractionDigits: 2, maximumFractionDigits: 2 }
       : (format ?? {});
-    const parts = new Intl.NumberFormat(locales, opts).formatToParts(value);
+    const parts = formatterFor(locales, opts).formatToParts(value);
 
     // Split into the integer side (everything up to and including the decimal
     // point) and the fractional "cents" digits.

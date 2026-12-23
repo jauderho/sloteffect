@@ -12,6 +12,7 @@ import {
   isEmoji,
   isIdeograph,
   LOWER,
+  loopRoll,
   makeRng,
   OVERSHOOT_HEADROOM,
   odometerDigit,
@@ -380,6 +381,51 @@ describe("padOvershoot — guard rows so the spring bounce never reveals blank",
       const guard = Math.ceil(travel * OVERSHOOT_HEADROOM);
       expect(guard).toBeGreaterThanOrEqual(overshootRows);
     }
+  });
+});
+
+describe("loopRoll — a counter roll split into constant loops and a tail", () => {
+  /** Rows as laid out: the loops above or below the tail. */
+  const layout = (r: ReturnType<typeof loopRoll>): string[] => {
+    const loops = Array(r.loops)
+      .fill([...DIGITS])
+      .flat() as string[];
+    return r.loopsFirst ? [...loops, ...r.tail] : [...r.tail, ...loops];
+  };
+  /** Glyphs in the order they pass the window, plus the overshoot past the end. */
+  const seen = (rows: string[], first: number, land: number): string[] => {
+    const step = land >= first ? 1 : -1;
+    const end = step > 0 ? rows.length : -1;
+    const out: string[] = [];
+    for (let i = first; i !== end; i += step) out.push(rows[i] as string);
+    return out;
+  };
+
+  it("shows exactly what buildRoll + padOvershoot would, for every roll", () => {
+    for (const from of DIGITS)
+      for (const to of DIGITS)
+        for (const direction of ["up", "down"] as const)
+          for (let cycles = 0; cycles <= COUNTER_CYCLE_CAP; cycles++) {
+            const plain = buildRoll(from, to, direction, 0, [], cycles);
+            const want = padOvershoot(plain.rows, plain.startRow, plain.endRow);
+            const got = loopRoll(from, to, direction, 0, cycles);
+            const rows = layout(got);
+            expect(rows).toHaveLength(got.rowCount);
+            expect(seen(rows, got.firstRow, got.landRow)).toEqual(
+              seen(want.rows, want.firstRow, want.landRow),
+            );
+          }
+  });
+
+  it("keeps the changing part short however far the digit spins", () => {
+    const r = loopRoll("0", "9", "up", 0, COUNTER_CYCLE_CAP);
+    expect(r.rowCount).toBeGreaterThan(60);
+    expect(r.tail.length).toBeLessThan(16);
+  });
+
+  it("`both` picks a side from the coin", () => {
+    expect(loopRoll("3", "7", "both", 0.1, 1).loopsFirst).toBe(true);
+    expect(loopRoll("3", "7", "both", 0.9, 1).loopsFirst).toBe(false);
   });
 });
 
